@@ -52,8 +52,8 @@ def calc():
     return str(eval(expr))  # EVAL001 critical (tainted)
 
 
-@app.route('/run')
-def run():
+@app.route('/run-code')
+def run_code():
     code = request.args.get('code')  # tainted
     exec(code)  # EVAL001 critical (tainted)
     compiled = compile(code, '<s>', 'eval')  # EVAL001 critical (tainted)
