@@ -88,6 +88,16 @@ class TestFixtures(unittest.TestCase):
                     code, 1,
                     f"{name}: exit code should be 1 (critical/high present)")
 
+    def test_eval001_exec_compile_lines(self):
+        code, findings = scan(os.path.join(FIX, "py_vuln.py"))
+        by_line = {}
+        for f in findings:
+            by_line.setdefault(f["line"], set()).add(f["rule_id"])
+        self.assertIn("EVAL001", by_line.get(58, set()),
+                      "exec(code) on py_vuln.py:58 did not fire EVAL001")
+        self.assertIn("EVAL001", by_line.get(59, set()),
+                      "compile(code, ...) on py_vuln.py:59 did not fire EVAL001")
+
     def test_clean_fixtures(self):
         for name in CLEAN:
             with self.subTest(fixture=name):
