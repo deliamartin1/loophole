@@ -135,6 +135,23 @@ def is_string_literal(arg):
         # template literal / interpolation markers inside
         if "${" in inner or "%s" in inner or "%(" in inner:
             return False
+        # "a" + code + "b" starts and ends with a quote but is dynamic:
+        # a + outside any string literal means concatenation, not a literal.
+        in_str = None
+        i = 0
+        while i < len(a):
+            ch = a[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            elif ch in "\"'`":
+                in_str = ch
+            elif ch == "+":
+                return False
+            i += 1
         return True
     if a.startswith("`") and a.endswith("`"):  # JS template literal
         return "${" not in a
@@ -328,6 +345,18 @@ def _first_arg(args):
             return args[:i]
         i += 1
     return args
+
+
+def _source_arg(args):
+    """Value of the source argument: source= kwarg when present, else first positional.
+
+    compile(source=code) and compile(code, '<s>', 'eval') must both be
+    judged on `code`; compile("x = 1", "<s>", "exec") stays clean.
+    """
+    m = re.search(r"(?:^|,)\s*source\s*=\s*", args)
+    if m:
+        return _first_arg(args[m.end():])
+    return _first_arg(args)
 
 
 def find_formatted_vars(lines, lang):
@@ -1125,6 +1154,10 @@ def rule_EVAL001(ctx):
             if builtin == "compile":
                 # Only the source argument matters; the mode/filename args
                 # are literals by construction.
+                args = _source_arg(args)
+            elif builtin == "exec":
+                # Only the source argument matters; globals/locals are not
+                # code. exec("x = 1", globals()) stays clean.
                 args = _first_arg(args)
             if is_string_literal(args):
                 continue  # eval("1+1") — smelly but not exploitable
