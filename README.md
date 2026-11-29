@@ -154,7 +154,7 @@ Loophole found 3 issue(s): 1 critical, 2 high, 0 medium
 | CRY002 | high | SHA-1 for password hashing |
 | CRY003 | high | DES / 3DES cipher use |
 | CRY004 | medium | Hardcoded IV |
-| EVAL001 | critical | `eval()` with dynamic input |
+| EVAL001 | critical | `eval()` / `exec()` / `compile()` with dynamic input |
 | EVAL002 | high | `new Function()` with dynamic input |
 | SSRF001 | high | HTTP request URL built from user input |
 | AUTH001 | medium | Sensitive route without visible auth (heuristic) |
