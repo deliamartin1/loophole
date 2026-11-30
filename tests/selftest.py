@@ -98,6 +98,25 @@ class TestFixtures(unittest.TestCase):
                     f"{[(f['rule_id'], f['line']) for f in findings]}")
                 self.assertEqual(code, 0, f"{name}: exit code should be 0")
 
+    def test_cmd004_escapeshellarg_sanitizer(self):
+        """Issue #263: escapeshellarg()/escapeshellcmd() silence CMD004,
+        but an unescaped part alongside the escaped part still fires."""
+        _code, findings = scan(os.path.join(FIX, "php_clean.php"))
+        clean_lines = {f["line"] for f in findings
+                       if f["rule_id"] == "CMD004"}
+        self.assertFalse(clean_lines,
+                         f"php_clean.php: CMD004 fired on lines "
+                         f"{sorted(clean_lines)}")
+        _code, findings = scan(os.path.join(FIX, "php_vuln.php"))
+        by_line = {}
+        for f in findings:
+            by_line.setdefault(f["line"], set()).add(f["rule_id"])
+        self.assertIn("CMD004", by_line.get(13, set()),
+                      "system($cmd) on php_vuln.php:13 did not fire CMD004")
+        self.assertIn("CMD004", by_line.get(64, set()),
+                      "partially escaped shell_exec($cmd3) on "
+                      "php_vuln.php:64 did not fire CMD004")
+
     def test_sarif_output(self):
         with tempfile.NamedTemporaryFile(suffix=".sarif",
                                          delete=False) as tmp:
