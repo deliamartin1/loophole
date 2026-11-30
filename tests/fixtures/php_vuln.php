@@ -57,3 +57,8 @@ include($up); // PATH001 ($_FILES taint)
 
 $raw = file_get_contents('php://input'); // tainted (php://input)
 eval($raw); // EVAL001 (php://input taint)
+
+// --- Issue #263: escapeshellarg() on one part does NOT clean the rest ---
+$extra = $_GET['extra'];
+$cmd3 = "convert " . escapeshellarg($_GET['file']) . " " . $extra;
+shell_exec($cmd3); // CMD004 critical (unescaped $extra still flows in)
