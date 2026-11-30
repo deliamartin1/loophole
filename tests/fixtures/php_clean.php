@@ -40,3 +40,11 @@ header('Location: /dashboard'); // REDIR001-safe: fixed target
 $safeName = basename($_FILES['up']['name']); // safe: basename strips directories
 $body = file_get_contents('php://input');
 $payload = json_decode($body, true); // safe: decoded, never executed
+
+// --- Issue #263: escapeshellarg()/escapeshellcmd() sanitise shell input ---
+$file = $_GET['file'];
+$cmd = "convert " . escapeshellarg($file) . " out.png";
+shell_exec($cmd); // CMD004-safe: user input shell-escaped
+$cmd2 = "convert " . escapeshellarg($_GET['file']) . " out.png";
+exec($cmd2); // CMD004-safe: direct source, shell-escaped
+shell_exec(escapeshellcmd("ls " . $_GET['dir'])); // CMD004-safe: whole command escaped
