@@ -846,6 +846,92 @@ def rule_CMD003(ctx):
     return out
 
 
+def _strip_shell_sanitizer_calls(text):
+    """Remove escapeshellarg()/escapeshellcmd() call spans from text.
+
+    Balanced-paren, quote-aware scan: a value passed through one of
+    these calls is shell-escaped, so it no longer counts as dynamic
+    input reaching a shell sink.
+    """
+    out = []
+    i = 0
+    pat = re.compile(r"escapeshell(?:arg|cmd)\s*\(")
+    while True:
+        m = pat.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        if m.start() > 0 and (text[m.start() - 1].isalnum()
+                              or text[m.start() - 1] in "_$"):
+            # part of a longer identifier: keep it, keep scanning
+            out.append(text[i:m.end()])
+            i = m.end()
+            continue
+        out.append(text[i:m.start()])
+        j = m.end()
+        depth = 1
+        quote = None
+        while j < len(text) and depth:
+            ch = text[j]
+            if quote:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        i = j
+    return "".join(out)
+
+
+def _php_var_rhs(lines, var, upto_line):
+    """RHS of the latest `$var = ...` assignment before upto_line (1-based)."""
+    rhs = None
+    pat = ASSIGN_PATTERNS["php"][0]
+    for line in lines[:upto_line - 1]:
+        m = re.search(pat, line)
+        if not m or m.group(1) != var:
+            continue
+        # avoid `==`, `!=`, `<=`, `>=` false matches
+        if re.match(r"[@$]{0,2}[A-Za-z_$\w]*\s*[=!<>]=\s*", line[m.start():]):
+            continue
+        rhs = m.group(2)
+    return rhs
+
+
+def _php_shell_cmd_sanitized(args, ctx, sink_line):
+    """True if every dynamic value reaching a PHP shell sink is escaped.
+
+    escapeshellarg() / escapeshellcmd() are the canonical shell-escaping
+    sanitisers (issue #263): a tainted variable whose latest assignment
+    wraps every tainted value in one of them — or a direct source used
+    only inside one — reaches the sink safe. Anything else (a bare
+    tainted variable, an unescaped concatenation alongside the escaped
+    part) still fires. Variables are expanded one hop at a time, up to
+    two hops; a value that cannot be resolved is treated as unsanitised.
+    """
+    expanded = args
+    for _ in range(2):
+        changed = False
+        for var in re.findall(r"\$[A-Za-z_]\w*", expanded):
+            rhs = _php_var_rhs(ctx.lines, var, sink_line)
+            if rhs is None:
+                continue
+            expanded = re.sub(r"(?<![\w$])" + re.escape(var) + r"(?![\w])",
+                              lambda m: "(" + rhs + ")", expanded)
+            changed = True
+        if not changed:
+            break
+    cleaned = _strip_shell_sanitizer_calls(expanded)
+    return "$" not in cleaned
+
+
 def rule_CMD004(ctx):
     """PHP exec/system/shell_exec/passthru with dynamic command."""
     pats = {"php": [r"(?i)\b(exec|system|shell_exec|passthru|popen|"
@@ -860,6 +946,8 @@ def rule_CMD004(ctx):
             continue
         taint_var, taint_src = ctx.flow(args)
         if "$" in args or taint_var:
+            if _php_shell_cmd_sanitized(args, ctx, i):
+                continue
             out.append(ctx.hit(
                 "CMD004", "critical",
                 f"Command injection via {m.group(1)}() (PHP)", i,
