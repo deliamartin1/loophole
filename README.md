@@ -144,7 +144,7 @@ Loophole found 3 issue(s): 1 critical, 2 high, 0 medium
 | CMD001 | critical | JS `child_process.exec/spawn` with dynamic command |
 | CMD002 | critical | Python `os.system` / `shell=True` with dynamic command |
 | CMD003 | critical | Go `exec.Command("sh","-c", …)` / tainted args |
-| CMD004 | critical | PHP `system/exec/shell_exec/passthru` with `$` input |
+| CMD004 | critical | PHP `system/exec/shell_exec/passthru` with `$` input; `escapeshellarg()`/`escapeshellcmd()` stay clean |
 | PATH001 | high | File operation on user-influenced path |
 | PATH002 | medium | `..` traversal combined with user input |
 | RAND001 | medium | `Math.random()` for tokens/secrets (JS) |
