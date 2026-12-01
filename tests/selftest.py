@@ -1552,6 +1552,72 @@ class TestFixtures(unittest.TestCase):
         line = 'u := "http://" + r.URL.Query().Get("h")'
         self.assertEqual(loophalt._code_line(line, "go"), line)
 
+    def test_cmd003_allowlisted_arg_not_flagged(self):
+        """Issue #264: a Go value validated against an allowlist before
+        exec.Command must not fire the high-severity tainted-arg
+        variant — map-membership check + early exit, comma-ok form,
+        or switch over string literals. An unvalidated value still
+        fires, a check after the sink does not count, and routing
+        the value through sh -c stays critical even when allowlisted."""
+        header = "package main\n\nfunc handle(r Request) {\n"
+        footer = "\t_ = cmd\n}\n"
+        allow_map = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        allow_ok = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif _, ok := allowed[mode]; !ok { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        allow_switch = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tswitch mode {\n'
+            '\tcase "report", "summary":\n'
+            '\tdefault:\n'
+            '\t\tlog.Fatal("bad mode")\n'
+            '\t}\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        unvalidated = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        late_check = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+        )
+        allow_sh = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("sh", "-c", "tool "+mode)\n'
+        )
+        cases = [
+            ("map", allow_map, []),
+            ("comma-ok", allow_ok, []),
+            ("switch", allow_switch, []),
+            ("unvalidated", unvalidated, ["high"]),
+            ("late-check", late_check, ["high"]),
+            ("allowlisted-sh", allow_sh, ["critical"]),
+        ]
+        for name, body, severities in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, "a.go"), "w") as fh:
+                        fh.write(header + body + footer)
+                    _code, data = scan_json(tmp)
+                    hits = [f for f in data["findings"]
+                            if f["rule_id"] == "CMD003"]
+                    self.assertEqual([f["severity"] for f in hits],
+                                     severities,
+                                     name + ": " + str(hits))
+
     def test_negative_max_size_rejected(self):
         """Issue #229: a negative --max-size exits 2 with a clear
         error and scans nothing, instead of silently disabling the
