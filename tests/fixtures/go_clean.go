@@ -39,6 +39,15 @@ func runIt() {
 	exec.Command("/usr/bin/ls", "-la").Run() // direct binary, no shell
 }
 
+func runAllowlisted(w http.ResponseWriter, r *http.Request) {
+	mode := r.URL.Query().Get("mode") // tainted, but allowlisted below
+	allowed := map[string]bool{"report": true, "summary": true}
+	if !allowed[mode] {
+		log.Fatal("bad mode")
+	}
+	exec.Command("tool", mode).Run() // allowlisted arg (issue #264): no CMD003
+}
+
 func strongCrypto(key []byte) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
