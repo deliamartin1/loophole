@@ -2694,6 +2694,52 @@ def rule_CMD002(ctx):
     return out
 
 
+def _go_allowlist_hit(code, name):
+    """True if code checks name against an allowlist (issue #264).
+
+    Recognised shapes, all on the guard line itself:
+    - map-membership check with early exit: `if !allowed[name] { ... }`
+    - comma-ok form: `if _, ok := allowed[name]; !ok { ... }`
+    - slice membership: `if !slices.Contains(allowed, name) { ... }`
+    - switch over the value: `switch name {` (cases over string
+      literals constrain it the same way `case name` does for Ruby
+      DISP001; the case bodies themselves are not inspected).
+    A positive check (`if allowed[name] {`) does not count: execution
+    reaches a sink after the block whether or not the check passed.
+    """
+    tail = r"\b" if re.search(r"\w$", name) else ""
+    esc = re.escape(name)
+    if re.search(r"!\s*\w+\s*\[\s*" + esc + tail + r"\s*\]", code):
+        return True
+    if re.search(r",\s*ok\s*:?=\s*\w+\s*\[\s*" + esc + tail +
+                 r"\s*\]\s*;\s*!ok\b", code):
+        return True
+    if re.search(r"!\s*slices\.Contains\s*\([^,]+,\s*" + esc + tail, code):
+        return True
+    if re.search(r"^\s*switch\s+" + esc + tail, code):
+        return True
+    return False
+
+
+def _go_allowlisted(ctx, expr, var, lineno):
+    """True if expr (or its tainted variable var) was checked against an
+    allowlist before the sink at lineno (issue #264).
+
+    A guard on an earlier comment-stripped line counts. A check after
+    the call does not count: the name must be validated before it
+    reaches the sink.
+    """
+    names = []
+    for n in (var, expr.strip()):
+        if n and n not in names:
+            names.append(n)
+    for j in range(lineno - 1):  # lines strictly before the sink
+        code = _code_line(ctx.lines[j], "go")
+        if any(_go_allowlist_hit(code, name) for name in names):
+            return True
+    return False
+
+
 def rule_CMD003(ctx):
     """Go exec.Command with dynamic args / sh -c."""
     out = []
@@ -2711,6 +2757,11 @@ def rule_CMD003(ctx):
                 "and never route user input through sh -c.",
                 taint=_taint_note(taint_var, taint_src, "exec.Command")))
         elif taint_var:
+            if _go_allowlisted(ctx, args, taint_var, i):
+                # Validated against an explicit allowlist before the
+                # sink (issue #264): the value can only be one of the
+                # listed literals, so it cannot inject an argument.
+                continue
             out.append(ctx.hit(
                 "CMD003", "high", "Tainted arg to exec.Command (Go)", i,
                 "User input reaches a process argument. Lower risk than "
