@@ -12,6 +12,16 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
   func literal, or signing-method check — stays clean; multiline
   calls, comments and string literals are handled.
 
+### Fixes
+
+- **CMD003 allowlist recognition (Go)** — the high-severity
+  tainted-arg variant no longer fires when the argument was first
+  validated against an explicit allowlist: a map-membership check
+  with early exit (`if !allowed[mode]`, comma-ok form, or
+  `slices.Contains`) or a `switch` over the value (fixes #264).
+  The check must come before the sink; routing the value through
+  `sh -c` still fires at critical.
+
 ## 1.4.0 — 2026-12-01
 
 ### Renamed
