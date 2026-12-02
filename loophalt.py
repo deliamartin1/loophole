@@ -2710,11 +2710,10 @@ _GO_EXIT_RE = re.compile(
     r"|\blog\.Panic\w*\s*\(")
 _GO_STRING_RE = re.compile(
     r'"(?:[^"\\]|\\.)*"|`[^`]*`|\'(?:[^\'\\]|\\.)*\'')
-_GO_FUNC_RE = re.compile(r"\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(")
+_GO_FUNC_RE = re.compile(r"\bfunc\s*(\(|[A-Za-z_])")
 _GO_CASE_RE = re.compile(r"case\s")
 _GO_DEFAULT_RE = re.compile(r"default\s*:")
 _GO_ASSIGN_OP_RE = re.compile(r":=|(?<![=!<>])=(?!=)")
-_GO_INCDEC_RE = re.compile(r"(\w+)\s*(\+\+|--)")
 
 
 def _strip_go_strings(line):
@@ -2798,9 +2797,13 @@ def _go_reassigned(line, name):
         m = _GO_ASSIGN_OP_RE.search(stmt)
         if m and word_in(stmt[:m.start()], name):
             return True
-        m = _GO_INCDEC_RE.search(stmt)
-        if m and m.group(1) == name:
-            return True
+        # `++` / `--` are statements, not expressions, in Go: a plain
+        # substring search is enough (and avoids a regex Sonar flags
+        # for super-linear backtracking).
+        for op in ("++", "--"):
+            idx = stmt.find(op)
+            if idx >= 0 and word_in(stmt[:idx], name):
+                return True
     return False
 
 
