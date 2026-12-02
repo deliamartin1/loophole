@@ -2694,48 +2694,185 @@ def rule_CMD002(ctx):
     return out
 
 
-def _go_allowlist_hit(code, name):
-    """True if code checks name against an allowlist (issue #264).
+# Literal patterns for Go allowlist guards (issue #264). The identifier
+# is never interpolated into a pattern: each regex captures a generic
+# identifier and the code compares it in Python, so this module no
+# longer trips its own REDOS002 rule the way the old
+# `re.search(... + esc + tail ...)` lines did.
+_GO_ALLOW_MAP_RE = re.compile(r"!\s*(\w+)\s*\[\s*(\w+)\s*\]")
+_GO_ALLOW_COMMA_OK_RE = re.compile(
+    r",\s*ok\s*:?=\s*(\w+)\s*\[\s*(\w+)\s*\]\s*;\s*!ok\b")
+_GO_ALLOW_CONTAINS_RE = re.compile(
+    r"!\s*slices\.Contains\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
+_GO_ALLOW_SWITCH_RE = re.compile(r"^\s*switch\s+(\w+)\s*\{")
+_GO_EXIT_RE = re.compile(
+    r"\breturn\b|\bpanic\s*\(|\bos\.Exit\s*\(|\blog\.Fatal\w*\s*\("
+    r"|\blog\.Panic\w*\s*\(")
+_GO_STRING_RE = re.compile(
+    r'"(?:[^"\\]|\\.)*"|`[^`]*`|\'(?:[^\'\\]|\\.)*\'')
+_GO_FUNC_RE = re.compile(r"\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(")
+_GO_CASE_RE = re.compile(r"case\s")
+_GO_DEFAULT_RE = re.compile(r"default\s*:")
+_GO_ASSIGN_OP_RE = re.compile(r":=|(?<![=!<>])=(?!=)")
+_GO_INCDEC_RE = re.compile(r"(\w+)\s*(\+\+|--)")
 
-    Recognised shapes, all on the guard line itself:
-    - map-membership check with early exit: `if !allowed[name] { ... }`
-    - comma-ok form: `if _, ok := allowed[name]; !ok { ... }`
-    - slice membership: `if !slices.Contains(allowed, name) { ... }`
-    - switch over the value: `switch name {` (cases over string
-      literals constrain it the same way `case name` does for Ruby
-      DISP001; the case bodies themselves are not inspected).
-    A positive check (`if allowed[name] {`) does not count: execution
-    reaches a sink after the block whether or not the check passed.
+
+def _strip_go_strings(line):
+    """Go line with string and rune literals blanked, so a guard (or an
+    exit) mentioned inside a literal is not mistaken for code."""
+    return _GO_STRING_RE.sub('""', line)
+
+
+def _go_block_end_and_exits(lines, start, open_col):
+    """(end_line, exits) for the { ... } block opening at
+    lines[start][open_col].
+
+    end_line is the 0-based index of the line holding the matching `}`.
+    exits is True when a top-level statement of the block exits
+    (return / panic / os.Exit / log.Fatal* / log.Panic*); an exit
+    nested inside an inner if/for/switch does not count, since it may
+    not run.
     """
-    tail = r"\b" if re.search(r"\w$", name) else ""
-    esc = re.escape(name)
-    if re.search(r"!\s*\w+\s*\[\s*" + esc + tail + r"\s*\]", code):
-        return True
-    if re.search(r",\s*ok\s*:?=\s*\w+\s*\[\s*" + esc + tail +
-                 r"\s*\]\s*;\s*!ok\b", code):
-        return True
-    if re.search(r"!\s*slices\.Contains\s*\([^,]+,\s*" + esc + tail, code):
-        return True
-    if re.search(r"^\s*switch\s+" + esc + tail, code):
-        return True
+    depth = 0
+    exits = False
+    started = False
+    for j in range(start, len(lines)):
+        code = _strip_go_strings(_code_line(lines[j], "go"))
+        k = open_col if j == start else 0
+        while k < len(code):
+            ch = code[k]
+            if ch == "{":
+                depth += 1
+                started = True
+            elif ch == "}":
+                depth -= 1
+                if started and depth == 0:
+                    return j, exits
+            elif started and depth == 1 and _GO_EXIT_RE.match(code, k):
+                exits = True
+            k += 1
+    return len(lines) - 1, exits
+
+
+def _go_switch_has_exiting_default(lines, start, open_col):
+    """True if the switch opening at lines[start][open_col] has a
+    `default:` clause whose body exits at its top level — an unmatched
+    value can then never reach a sink after the switch (issue #264).
+    A switch with no default, or a default that only logs, does not
+    count: any other value falls through to the sink unvalidated."""
+    depth = 0
+    in_default = False
+    for j in range(start, len(lines)):
+        code = _strip_go_strings(_code_line(lines[j], "go"))
+        k = open_col if j == start else 0
+        while k < len(code):
+            ch = code[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return False
+            elif depth == 1:
+                m = _GO_DEFAULT_RE.match(code, k)
+                if m:
+                    in_default = True
+                    k += len(m.group(0))
+                    continue
+                if _GO_CASE_RE.match(code, k):
+                    in_default = False
+                elif in_default and _GO_EXIT_RE.match(code, k):
+                    return True
+            k += 1
     return False
 
 
-def _go_allowlisted(ctx, expr, var, lineno):
-    """True if expr (or its tainted variable var) was checked against an
-    allowlist before the sink at lineno (issue #264).
+def _go_reassigned(line, name):
+    """True if this line assigns to `name` (`:=`, `=`, `+=`, `++`, ...).
 
-    A guard on an earlier comment-stripped line counts. A check after
-    the call does not count: the name must be validated before it
-    reaches the sink.
+    A guard validated the old value; after a reassignment the sink
+    sees a new, unvalidated one (issue #264). Comparisons (`==`,
+    `!=`) are not assignments."""
+    code = _strip_go_strings(_code_line(line, "go"))
+    for stmt in code.split(";"):
+        m = _GO_ASSIGN_OP_RE.search(stmt)
+        if m and word_in(stmt[:m.start()], name):
+            return True
+        m = _GO_INCDEC_RE.search(stmt)
+        if m and m.group(1) == name:
+            return True
+    return False
+
+
+def _go_allowlist_hit(code, name):
+    """(shape, brace) of the allowlist guard on this line for `name`,
+    or (None, -1). `brace` is the index of the guard block's opening
+    `{` in `code`; `code` must already be comment- and string-stripped.
+    The identifier must match exactly, so a guard for `mode` never
+    validates `mode2` (issue #264).
+
+    Recognised shapes:
+    - map-membership check: `if !allowed[name] { ... }`
+    - comma-ok form: `if _, ok := allowed[name]; !ok { ... }`
+    - slice membership: `if !slices.Contains(allowed, name) { ... }`
+    - switch over the value: `switch name {`
+    A positive check (`if allowed[name] {`) does not count: execution
+    reaches a sink after the block whether or not the check passed.
+    Whether the guard actually validates is decided by the caller:
+    the rejection branch (or the switch's default) must exit, the
+    guard must be in the same function as the sink, and the value
+    must not be reassigned before the sink.
+    """
+    m = _GO_ALLOW_MAP_RE.search(code)
+    if m and m.group(2) == name:
+        return "map", code.find("{", m.end())
+    m = _GO_ALLOW_COMMA_OK_RE.search(code)
+    if m and m.group(2) == name:
+        return "comma-ok", code.find("{", m.end())
+    m = _GO_ALLOW_CONTAINS_RE.search(code)
+    if m and m.group(2) == name:
+        return "contains", code.find("{", m.end())
+    m = _GO_ALLOW_SWITCH_RE.search(code)
+    if m and m.group(1) == name:
+        return "switch", m.end() - 1  # the `{` is the last char matched
+    return None, -1
+
+
+def _go_allowlisted(ctx, expr, var, lineno):
+    """True if `var` was checked against an allowlist before the sink
+    at lineno (issue #264).
+
+    The guard must be in the same function as the sink — a guard in
+    an earlier, unrelated function does not count. A map / comma-ok /
+    slices.Contains guard counts only when its rejection branch exits
+    (return / panic / os.Exit / log.Fatal*); a switch counts only
+    when it has a `default:` whose body exits. A guard stops counting
+    once the value is reassigned. A check after the sink never counts.
     """
     names = []
     for n in (var, expr.strip()):
         if n and n not in names:
             names.append(n)
-    for j in range(lineno - 1):  # lines strictly before the sink
-        code = _code_line(ctx.lines[j], "go")
-        if any(_go_allowlist_hit(code, name) for name in names):
+    start = 0
+    for j in range(lineno - 2, -1, -1):
+        if _GO_FUNC_RE.search(
+                _strip_go_strings(_code_line(ctx.lines[j], "go"))):
+            start = j
+            break
+    for j in range(start, lineno - 1):  # lines strictly before the sink
+        code = _strip_go_strings(_code_line(ctx.lines[j], "go"))
+        for name in names:
+            shape, brace = _go_allowlist_hit(code, name)
+            if shape is None or brace < 0:
+                continue
+            if shape == "switch":
+                if not _go_switch_has_exiting_default(ctx.lines, j, brace):
+                    continue
+            elif not _go_block_end_and_exits(ctx.lines, j, brace)[1]:
+                continue
+            if any(_go_reassigned(ctx.lines[k], name)
+                   for k in range(j + 1, lineno - 1)):
+                continue
             return True
     return False
 
@@ -2757,10 +2894,19 @@ def rule_CMD003(ctx):
                 "and never route user input through sh -c.",
                 taint=_taint_note(taint_var, taint_src, "exec.Command")))
         elif taint_var:
-            if _go_allowlisted(ctx, args, taint_var, i):
-                # Validated against an explicit allowlist before the
-                # sink (issue #264): the value can only be one of the
-                # listed literals, so it cannot inject an argument.
+            tainted_vars = [v for v in ctx.taint_asof(i)
+                            if word_in(args, v)]
+            direct = any(re.search(p, _strip_go_strings(args))
+                         for p in TAINT_SOURCES["go"])
+            if (not direct and tainted_vars
+                    and all(_go_allowlisted(ctx, args, v, i)
+                            for v in tainted_vars)):
+                # Every tainted argument was validated against an
+                # explicit allowlist before the sink (issue #264): each
+                # value can only be one of the listed literals, so it
+                # cannot inject an argument. One unvalidated argument —
+                # or a taint source written inline in the call — keeps
+                # the finding.
                 continue
             out.append(ctx.hit(
                 "CMD003", "high", "Tainted arg to exec.Command (Go)", i,
