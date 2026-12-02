@@ -1556,9 +1556,14 @@ class TestFixtures(unittest.TestCase):
         """Issue #264: a Go value validated against an allowlist before
         exec.Command must not fire the high-severity tainted-arg
         variant — map-membership check + early exit, comma-ok form,
-        or switch over string literals. An unvalidated value still
-        fires, a check after the sink does not count, and routing
-        the value through sh -c stays critical even when allowlisted."""
+        slices.Contains, or switch over string literals. An unvalidated
+        value still fires, a check after the sink does not count, and
+        routing the value through sh -c stays critical even when
+        allowlisted. Follow-up hardening: the guard's rejection branch
+        (or the switch's default) must exit, the value must not be
+        reassigned between guard and sink, a guard for one name never
+        validates another, a guard named inside a string literal does
+        not count, and every tainted argument must be allowlisted."""
         header = "package main\n\nfunc handle(r Request) {\n"
         footer = "\t_ = cmd\n}\n"
         allow_map = (
@@ -1598,6 +1603,74 @@ class TestFixtures(unittest.TestCase):
             '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
             '\tcmd := exec.Command("sh", "-c", "tool "+mode)\n'
         )
+        allow_contains = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := []string{"report", "summary"}\n'
+            '\tif !slices.Contains(allowed, mode) { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        switch_no_default = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tswitch mode {\n'
+            '\tcase "report", "summary":\n'
+            '\t}\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        switch_dead_default = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tswitch mode {\n'
+            '\tcase "report", "summary":\n'
+            '\tdefault:\n'
+            '\t\tprintln("bad mode")\n'
+            '\t}\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        guard_no_exit = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { println("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        guard_comma_ok_no_exit = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif _, ok := allowed[mode]; !ok { println("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        reassigned = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tmode = r.URL.Query().Get("mode")\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        wrong_name = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tmode2 := r.URL.Query().Get("mode2")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode2)\n'
+        )
+        literal_guard = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\t_ = "if !allowed[mode] { log.Fatal(\\"bad mode\\") }"\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        two_args_one_bad = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tother := r.URL.Query().Get("other")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode, other)\n'
+        )
+        two_args_both_ok = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tother := r.URL.Query().Get("other")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tif !allowed[other] { log.Fatal("bad other") }\n'
+            '\tcmd := exec.Command("tool", mode, other)\n'
+        )
         cases = [
             ("map", allow_map, []),
             ("comma-ok", allow_ok, []),
@@ -1605,6 +1678,16 @@ class TestFixtures(unittest.TestCase):
             ("unvalidated", unvalidated, ["high"]),
             ("late-check", late_check, ["high"]),
             ("allowlisted-sh", allow_sh, ["critical"]),
+            ("slices-contains", allow_contains, []),
+            ("switch-no-default", switch_no_default, ["high"]),
+            ("switch-dead-default", switch_dead_default, ["high"]),
+            ("guard-no-exit", guard_no_exit, ["high"]),
+            ("comma-ok-no-exit", guard_comma_ok_no_exit, ["high"]),
+            ("reassigned", reassigned, ["high"]),
+            ("wrong-name", wrong_name, ["high"]),
+            ("literal-guard", literal_guard, ["high"]),
+            ("two-args-one-bad", two_args_one_bad, ["high"]),
+            ("two-args-both-ok", two_args_both_ok, []),
         ]
         for name, body, severities in cases:
             with self.subTest(name=name):
@@ -1617,6 +1700,30 @@ class TestFixtures(unittest.TestCase):
                     self.assertEqual([f["severity"] for f in hits],
                                      severities,
                                      name + ": " + str(hits))
+
+    def test_cmd003_allowlist_guard_in_other_function_ignored(self):
+        """Issue #264 follow-up: a guard in an earlier, unrelated
+        function must not silence a sink in a later function — the
+        guard search is scoped to the enclosing function."""
+        src = (
+            "package main\n\n"
+            "func guard(r Request) {\n"
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            "}\n\n"
+            "func handle(r Request) {\n"
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+            "\t_ = cmd\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "a.go"), "w") as fh:
+                fh.write(src)
+            _code, data = scan_json(tmp)
+            hits = [f for f in data["findings"]
+                    if f["rule_id"] == "CMD003"]
+            self.assertEqual([f["severity"] for f in hits], ["high"])
 
     def test_negative_max_size_rejected(self):
         """Issue #229: a negative --max-size exits 2 with a clear
