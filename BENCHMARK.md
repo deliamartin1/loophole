@@ -21,9 +21,9 @@ clean code samples.
 | **Detection rate (all vulnerable files)** | **18 / 25 = 72%** |
 | Detection — direct / sink-inline shapes | 18 / 18 = **100%** |
 | Detection — variable-mediated / indirect shapes | 0 / 7 = **0%** |
-| **False-positive rate (clean files with ≥1 finding)** | **4 / 18 = 22%** |
-| False-positive findings | 5 total (3 app-configuration heuristics, 2 substantive) |
-| Total findings across corpus | 29 |
+| **False-positive rate (clean files with ≥1 finding)** | **3 / 18 = 17%** |
+| False-positive findings | 4 total (3 app-configuration heuristics, 1 substantive) |
+| Total findings across corpus | 28 |
 
 The split is the story of this benchmark: Loophalt detects **every**
 vulnerability in the corpus when the dangerous value is constructed at the
@@ -111,7 +111,7 @@ hidden.
 | go/vuln_cmd003_sh_c.go | vulnerable | CMD003 | CMD003 | ✅ detected |
 | go/vuln_tls004_insecure_skip_verify.go | vulnerable | TLS004 | TLS004 | ✅ detected |
 | go/clean_parameterized_query.go | clean | — | — | ✅ silent |
-| go/clean_exec_allowlist.go | clean | — | CMD003 | ⚠️ false positive |
+| go/clean_exec_allowlist.go | clean | — | — | ✅ silent |
 | go/clean_tls_config.go | clean | — | — | ✅ silent |
 
 ### PHP
@@ -157,7 +157,7 @@ variant (`q = f"SELECT … {uid}"` in the project's own fixtures) *is*
 tracked through a variable, so propagation exists for some constructions
 but not for `%`-formatting or plain concatenation.
 
-## False positives (5 findings on 4 clean files)
+## False positives (4 findings on 3 clean files)
 
 Two categories:
 
@@ -169,15 +169,19 @@ vulnerable Express samples). They are not wrong about the snippets, but
 on a snippet-level corpus they are orthogonal noise; on real projects
 they are one finding per app, not per file.
 
-**Substantive (2 findings).**
+**Substantive (1 finding).**
 
-- **CMD003** on `go/clean_exec_allowlist.go` — the "tainted arg to
-  exec.Command" variant fires even though the argument is validated
-  against an allowlist before use. The scanner cannot see the validation,
-  so hardened code is flagged at high severity.
 - **CMD004** on `php/clean_escapeshellarg.php` — `shell_exec("ping -c 1 " . escapeshellarg($host))`
   is flagged even though `escapeshellarg()` is the canonical PHP fix for
   exactly this rule. The rule does not recognise the sanitiser.
+
+Update (2026-12-02): the CMD003 allowlist false positive on
+`go/clean_exec_allowlist.go` was fixed by PR #339 (fixes #264) — the
+scanner now recognises allowlist validation before `exec.Command`
+(map / comma-ok / `slices.Contains` guards with an exiting rejection
+branch, or a `switch` with an exiting `default:`), so that file is
+silent. The Go table and the headline counts above already reflect
+the fixed scanner.
 
 ## Limitations of this benchmark
 
