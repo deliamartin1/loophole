@@ -1563,7 +1563,10 @@ class TestFixtures(unittest.TestCase):
         (or the switch's default) must exit, the value must not be
         reassigned between guard and sink, a guard for one name never
         validates another, a guard named inside a string literal does
-        not count, and every tainted argument must be allowlisted."""
+        not count, and every tainted argument must be allowlisted.
+        Second round: the guard's `if` must not carry an extra `&&`
+        conjunct, the allowlist collection must not be built from the
+        value itself, and switch cases must be string literals."""
         header = "package main\n\nfunc handle(r Request) {\n"
         footer = "\t_ = cmd\n}\n"
         allow_map = (
@@ -1671,6 +1674,35 @@ class TestFixtures(unittest.TestCase):
             '\tif !allowed[other] { log.Fatal("bad other") }\n'
             '\tcmd := exec.Command("tool", mode, other)\n'
         )
+        switch_nonliteral_case = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tother := r.URL.Query().Get("other")\n'
+            '\tswitch mode {\n'
+            '\tcase other:\n'
+            '\tdefault:\n'
+            '\t\tlog.Fatal("bad mode")\n'
+            '\t}\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        guard_extra_conjunct = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tenforce := true\n'
+            '\tallowed := map[string]bool{"report": true, "summary": true}\n'
+            '\tif !allowed[mode] && enforce { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        allowlist_from_value = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := []string{mode}\n'
+            '\tif !slices.Contains(allowed, mode) { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
+        allowlist_map_from_value = (
+            '\tmode := r.URL.Query().Get("mode")\n'
+            '\tallowed := map[string]bool{mode: true}\n'
+            '\tif !allowed[mode] { log.Fatal("bad mode") }\n'
+            '\tcmd := exec.Command("tool", mode)\n'
+        )
         cases = [
             ("map", allow_map, []),
             ("comma-ok", allow_ok, []),
@@ -1688,6 +1720,10 @@ class TestFixtures(unittest.TestCase):
             ("literal-guard", literal_guard, ["high"]),
             ("two-args-one-bad", two_args_one_bad, ["high"]),
             ("two-args-both-ok", two_args_both_ok, []),
+            ("switch-nonliteral-case", switch_nonliteral_case, ["high"]),
+            ("guard-extra-conjunct", guard_extra_conjunct, ["high"]),
+            ("allowlist-from-value", allowlist_from_value, ["high"]),
+            ("allowlist-map-from-value", allowlist_map_from_value, ["high"]),
         ]
         for name, body, severities in cases:
             with self.subTest(name=name):
