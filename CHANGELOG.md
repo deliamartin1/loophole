@@ -20,7 +20,12 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
   with early exit (`if !allowed[mode]`, comma-ok form, or
   `slices.Contains`) or a `switch` over the value (fixes #264).
   The check must come before the sink; routing the value through
-  `sh -c` still fires at critical.
+  `sh -c` still fires at critical. The guard is now strict: its
+  rejection branch (or the switch's `default:`) must exit, the guard
+  must be in the same function as the sink, the value must not be
+  reassigned between guard and sink, and every tainted argument must
+  be allowlisted. The allowlist patterns are precompiled literals,
+  so the scanner no longer flags itself with REDOS002.
 
 ## 1.4.0 — 2026-12-01
 
