@@ -2711,8 +2711,8 @@ _GO_EXIT_RE = re.compile(
 _GO_STRING_RE = re.compile(
     r'"(?:[^"\\]|\\.)*"|`[^`]*`|\'(?:[^\'\\]|\\.)*\'')
 _GO_FUNC_RE = re.compile(r"\bfunc\s*(\(|[A-Za-z_])")
-_GO_CASE_RE = re.compile(r"case\s")
-_GO_DEFAULT_RE = re.compile(r"default\s*:")
+_GO_CASE_RE = re.compile(r"\bcase\s")
+_GO_DEFAULT_RE = re.compile(r"\bdefault\s*:")
 _GO_ASSIGN_OP_RE = re.compile(r":=|(?<![=!<>])=(?!=)")
 
 
@@ -2755,12 +2755,16 @@ def _go_block_end_and_exits(lines, start, open_col):
 
 def _go_switch_has_exiting_default(lines, start, open_col):
     """True if the switch opening at lines[start][open_col] has a
-    `default:` clause whose body exits at its top level — an unmatched
-    value can then never reach a sink after the switch (issue #264).
-    A switch with no default, or a default that only logs, does not
-    count: any other value falls through to the sink unvalidated."""
+    `default:` clause whose body exits at its top level AND every
+    `case` clause lists only string literals — an unmatched value can
+    then never reach a sink after the switch (issue #264). A switch
+    with no default, a default that only logs, or a non-literal case
+    (a value the switch does not constrain) does not count: any other
+    value falls through to the sink unvalidated."""
     depth = 0
     in_default = False
+    default_exits = False
+    all_literal = True
     for j in range(start, len(lines)):
         code = _strip_go_strings(_code_line(lines[j], "go"))
         k = open_col if j == start else 0
@@ -2771,19 +2775,31 @@ def _go_switch_has_exiting_default(lines, start, open_col):
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    return False
+                    return default_exits and all_literal
             elif depth == 1:
                 m = _GO_DEFAULT_RE.match(code, k)
                 if m:
                     in_default = True
                     k += len(m.group(0))
                     continue
-                if _GO_CASE_RE.match(code, k):
+                m = _GO_CASE_RE.match(code, k)
+                if m:
                     in_default = False
-                elif in_default and _GO_EXIT_RE.match(code, k):
-                    return True
+                    colon = code.find(":", m.end())
+                    if colon < 0:
+                        all_literal = False
+                        k = len(code)
+                    else:
+                        rest = code[m.end():colon].replace(
+                            '""', "").replace(",", "").strip()
+                        if rest:
+                            all_literal = False
+                        k = colon + 1
+                    continue
+                if in_default and _GO_EXIT_RE.match(code, k):
+                    default_exits = True
             k += 1
-    return False
+    return default_exits and all_literal
 
 
 def _go_reassigned(line, name):
@@ -2807,11 +2823,28 @@ def _go_reassigned(line, name):
     return False
 
 
+def _go_collection_tainted(lines, start, upto, collection, name):
+    """True if the allowlist `collection` is built from `name` before
+    line `upto` — e.g. `allowed := []string{mode}` or
+    `allowed[mode] = true` — so membership in it proves nothing about
+    the value (issue #264)."""
+    for j in range(start, upto):
+        code = _strip_go_strings(_code_line(lines[j], "go"))
+        for stmt in code.split(";"):
+            m = _GO_ASSIGN_OP_RE.search(stmt)
+            if (m and word_in(stmt[:m.start()], collection)
+                    and word_in(stmt, name)):
+                return True
+    return False
+
+
 def _go_allowlist_hit(code, name):
-    """(shape, brace) of the allowlist guard on this line for `name`,
-    or (None, -1). `brace` is the index of the guard block's opening
-    `{` in `code`; `code` must already be comment- and string-stripped.
-    The identifier must match exactly, so a guard for `mode` never
+    """(shape, brace, collection) of the allowlist guard on this line
+    for `name`, or (None, -1, None). `brace` is the index of the guard
+    block's opening `{` in `code`; `collection` is the allowlist
+    variable for the map / comma-ok / slices.Contains shapes (None for
+    a switch). `code` must already be comment- and string-stripped;
+    the identifier must match exactly, so a guard for `mode` never
     validates `mode2` (issue #264).
 
     Recognised shapes:
@@ -2828,17 +2861,17 @@ def _go_allowlist_hit(code, name):
     """
     m = _GO_ALLOW_MAP_RE.search(code)
     if m and m.group(2) == name:
-        return "map", code.find("{", m.end())
+        return "map", code.find("{", m.end()), m.group(1)
     m = _GO_ALLOW_COMMA_OK_RE.search(code)
     if m and m.group(2) == name:
-        return "comma-ok", code.find("{", m.end())
+        return "comma-ok", code.find("{", m.end()), m.group(1)
     m = _GO_ALLOW_CONTAINS_RE.search(code)
     if m and m.group(2) == name:
-        return "contains", code.find("{", m.end())
+        return "contains", code.find("{", m.end()), m.group(1)
     m = _GO_ALLOW_SWITCH_RE.search(code)
     if m and m.group(1) == name:
-        return "switch", m.end() - 1  # the `{` is the last char matched
-    return None, -1
+        return "switch", m.end() - 1, None  # the `{` is the last char matched
+    return None, -1, None
 
 
 def _go_allowlisted(ctx, expr, var, lineno):
@@ -2848,9 +2881,12 @@ def _go_allowlisted(ctx, expr, var, lineno):
     The guard must be in the same function as the sink — a guard in
     an earlier, unrelated function does not count. A map / comma-ok /
     slices.Contains guard counts only when its rejection branch exits
-    (return / panic / os.Exit / log.Fatal*); a switch counts only
-    when it has a `default:` whose body exits. A guard stops counting
-    once the value is reassigned. A check after the sink never counts.
+    (return / panic / os.Exit / log.Fatal*), its `if` carries no extra
+    `&&` conjunct, and the allowlist collection was not itself built
+    from the value. A switch counts only when it has a `default:`
+    whose body exits and every `case` lists string literals. A guard
+    stops counting once the value is reassigned. A check after the sink
+    never counts.
     """
     names = []
     for n in (var, expr.strip()):
@@ -2865,13 +2901,23 @@ def _go_allowlisted(ctx, expr, var, lineno):
     for j in range(start, lineno - 1):  # lines strictly before the sink
         code = _strip_go_strings(_code_line(ctx.lines[j], "go"))
         for name in names:
-            shape, brace = _go_allowlist_hit(code, name)
+            shape, brace, collection = _go_allowlist_hit(code, name)
             if shape is None or brace < 0:
+                continue
+            hdr = code[:brace]
+            m_if = re.search(r"\bif\b", hdr)
+            if m_if and "&&" in hdr[m_if.start():]:
+                # Extra conjunct: the exit needs more than the
+                # allowlist check (e.g. `if !allowed[mode] && enforce`),
+                # so an unallowlisted value can still reach the sink.
                 continue
             if shape == "switch":
                 if not _go_switch_has_exiting_default(ctx.lines, j, brace):
                     continue
             elif not _go_block_end_and_exits(ctx.lines, j, brace)[1]:
+                continue
+            if (collection is not None and _go_collection_tainted(
+                    ctx.lines, start, j, collection, name)):
                 continue
             if any(_go_reassigned(ctx.lines[k], name)
                    for k in range(j + 1, lineno - 1)):
