@@ -1,6 +1,6 @@
 # Loophalt Accuracy Benchmark — v1
 
-An honest, reproducible accuracy check of the [Loophalt](https://github.com/rootsiemen/loophalt)
+An honest, reproducible accuracy check of the [Loophalt](https://github.com/loophalt/loophalt)
 static security scanner against a hand-labelled corpus of vulnerable and
 clean code samples.
 
@@ -227,4 +227,4 @@ their only SAST layer for injection-class bugs.
 - `corpus/` — the 43 labelled samples (`corpus/labels.json` is the manifest)
 - `run_benchmark.py` — the runner (stdlib only)
 - `results.json` — full machine-readable results of the run reported here
-- `repo/` — pristine clone of rootsiemen/loophalt used for the run (unmodified)
+- `repo/` — pristine clone of loophalt/loophalt used for the run (unmodified)
