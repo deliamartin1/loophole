@@ -6,11 +6,294 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
 
 ### Added
 
+- **NOSQL001 ported to Go (fixes #157)** — `collection.(Find|FindOne|
+  FindOneAndUpdate|FindOneAndDelete|FindOneAndReplace|UpdateOne|
+  UpdateMany|DeleteOne|DeleteMany|ReplaceOne|Aggregate|
+  CountDocuments)(...)` calls in files importing `mongo-driver` now
+  fire NOSQL001 (high) when the filter carries request data
+  (`r.FormValue` / `r.URL.Query()`), including a filter held in a
+  variable (`filter := bson.M{...}` — resolved to its last assignment,
+  with taint retained when that assignment sits in a conditional
+  branch, since composite literals do not propagate taint). Multiline
+  filters, map-index writes, alias chains and `req`/`request`
+  receivers are handled; scalar casts (`strconv.Atoi` and friends)
+  stay silent, and only the filter argument is checked. A literal
+  filter and a filter rebuilt from literals stay clean, as does a
+  `Find` on a non-mongo type. Go fixtures extended and covered by
+  selftest; `scan --rules` lists NOSQL001 with `go`.
+- **ZIP001 ported to Go (fixes #158)** — `os.Create` / `os.OpenFile` /
+  `os.WriteFile` whose path is built from a zip/tar member name (`f.Name`,
+  `hdr.Name`, or a variable assigned from one) now fire ZIP001 (high,
+  CWE-22) when the file uses `archive/zip` or `archive/tar`, including
+  paths built with `filepath.Join` or `fmt.Sprintf` and sink calls split
+  across lines. A guarded extraction (`filepath.Clean` + destination-prefix
+  `strings.HasPrefix` check) stays silent, as do fixed output paths and
+  files with no archive import. Go fixtures extended and covered by
+  selftest; 111 rules total, `CACHE_VERSION` 14.
+- **EVAL005 (fixes #365)** — new rule: Node `vm` module executes
+  user-controlled code — `vm.runInNewContext` / `runInThisContext` /
+  `runInContext` / `compileFunction` with a tainted or dynamically
+  built first (code) argument. A literal code string stays silent. A
+  `vm` context is not a sandbox, so the rule is high severity
+  (CWE-95), like EVAL002. JS fixtures added and covered by selftest;
+  112 rules total.
+- **C# support (fixes #42)** — `.cs` files are now detected and scanned:
+  five new C# rules (SQLI006 `SqlCommand` / `CommandText` built from
+  `$"…{…}"` interpolation, `+` concat or `string.Format`; CMD006
+  `Process.Start` / `ProcessStartInfo` with user-controlled input,
+  especially `cmd.exe /c` / `powershell`; XSS008 `Response.Write` of
+  unencoded input; DESER004 `BinaryFormatter.Deserialize`; TLS005
+  `ServerCertificateCustomValidationCallback => true` /
+  `DangerousAcceptAnyServerCertificateValidator`), plus taint sources
+  (`Request.Query` / `Form` / `Headers` / `Body`, `HttpContext.Request`,
+  `Console.ReadLine()`, `args[0]`). The secrets/crypto rules are wired
+  for C# too (SEC001–SEC006, CRY001/CRY002/CRY003/CRY006). Parameterized
+  queries, literal commands, `HtmlEncode`d output and validating TLS
+  callbacks stay clean. C# fixtures added and covered by selftest;
+  107 rules total, `CACHE_VERSION` 10.
+- **New rule DOS001: unbounded request-body read in Go (fixes #368)** —
+  `io.ReadAll` / `ioutil.ReadAll` on `r.Body` / `req.Body` /
+  `c.Request.Body` now fire DOS001 (medium, CWE-400): one oversized
+  request can exhaust server memory. Reads wrapped in
+  `http.MaxBytesReader` / `io.LimitReader`, a body reassigned to a
+  bounded reader, and `ReadAll` of a non-body value stay clean. Go
+  fixtures extended and covered by selftest; 108 rules total,
+  `CACHE_VERSION` 11.
+
+- **Scan standard input (fixes #143)** — `loophole scan -` reads piped
+  code instead of a file, for editor and pipeline integration
+  (`echo 'eval(x)' | loophole scan - --stdin-lang py`). `--stdin-lang`
+  states the language; `--stdin-filename` guesses it from the extension
+  and is the path shown in reports (`<stdin>` when omitted). The full
+  rule set, inline suppressions, `.loophalt.json` config, `--severity` /
+  `--fail-on`, and the `--json` / `--sarif` / `--html` / `--junit` /
+  `--gitlab` writers behave exactly as for a file scan, with the same
+  exit-code contract. `-` cannot be combined with file paths, and the
+  `--max-size` cap applies to the piped bytes.
+- **Rust support (fixes #43)** — `.rs` files are now scanned: taint
+  sources for `std::env::args`, `std::io::stdin` and axum / actix-web
+  extractors (`Query` / `Json` / `Form` / `Path`); new rules CMD007
+  (`Command::new("sh")` with `-c` and tainted input, or a tainted
+  program/argument) and SQLI007 (`format!`-built or tainted queries to
+  `.query()` / `.execute()` / `sqlx::query`); TLS001 (reqwest
+  `danger_accept_invalid_certs(true)`), CRY001/CRY002/CRY006 (`md5` /
+  `sha1` / `sha2` crates for password hashing), SEC001–SEC006,
+  PATH001/PATH002 (`fs::read` / `File::open`), REDOS001
+  (`Regex::new` with nested quantifiers), PERM001 (`set_mode(0o777)`)
+  and BIND001 (`TcpListener::bind("0.0.0.0:…")`) extended to Rust.
+  Fixtures `rs_vuln.rs` / `rs_clean.rs` and `test_issue43_rust`
+  cover the new shapes; parameterized queries (`?` / `$1`), literal
+  commands and literal paths stay silent. 111 rules total, `CACHE_VERSION` 12.
+
+- **SEC001–SEC005 ported to Ruby** — hardcoded API keys, passwords,
+  private-key material, `AKIA…` AWS keys and high-entropy
+  secret-named strings are now flagged in `.rb` files, including
+  `CONSTANT`, hash-key (`key:`) and hash-rocket (`:key =>`) forms
+  (fixes #281). `ENV['…']` reads and placeholder values stay clean.
+  Maintainer review: also covers quoted-key hash rockets
+  (`"key" =>`), bracket-index assignment (`config[:key] =`) and
+  or-assign (`@key ||=`); a hardcoded fallback after `ENV["K"] ||`
+  is still flagged, and a long `ENV.fetch("NAME")` name no longer
+  fires SEC005. (Rebased onto upstream main ef72f0e; no behaviour
+  change — keeps the C#/Rust SEC wiring alongside Ruby. SonarCloud:
+  clean-fixture `ENV.fetch` defaults are `nil` so no credential
+  literal remains, and the intentional password line in
+  `ruby_vuln.rb` carries `NOSONAR`.)
+- **DESER003 extended to Oj.load (fixes #310)** — `Oj.load` /
+  `Oj.object_load` in `:auto` / `:object` mode on dynamic or
+  tainted input now fire DESER003 (high on user-controlled input,
+  medium on dynamic data of unknown origin), matching the existing
+  `Marshal.load` handling. `Oj.load` with `mode: :strict` /
+  `mode: :compat`, `Oj.strict_load`, and a literal JSON string stay
+  clean. Ruby fixtures extended and covered by selftest.
+
+- **TLS002 ported to Ruby** — flags `ssl_version = :TLSv1` / `:TLSv1_1` /
+  `:SSLv3` / `:SSLv23` (and the `"TLSv1"` string form) on
+  `OpenSSL::SSL::SSLContext` (fixes #287). Pinning TLS 1.2+ (`:TLSv1_2` /
+  `:TLSv1_3`) stays clean, and `--fix-dry` now rewrites Ruby pins to
+  `:TLSv1_2`.
+
+- **CRLF001 ported to Ruby** — flags `headers[...] = ...` /
+  `response.headers[...] = ...` assignments whose value is tainted
+  or interpolated from user input (fixes #298). A literal header
+  value stays clean, as does a sink named only in a comment.
+  Follow-up: concatenation, shorthand (`#@var`) interpolation,
+  request-header copies, compound writes (`||=`, `+=`), and
+  multiline/heredoc values are flagged too; validated picks of
+  literals, percent literals, and sinks inside strings stay clean.
 - **JWT001 ported to Go** — flags `ParseUnverified` (always skips
   verification) and `jwt.Parse` / `ParseWithClaims` called with a
   `nil` key function (fixes #75). A real key function — variable,
   func literal, or signing-method check — stays clean; multiline
   calls, comments and string literals are handled.
+- **CSRF001 ported to Go** — state-changing `net/http` handlers with
+  no CSRF defence (gin/chi `POST`/`PUT`/`PATCH`/`DELETE` routes,
+  `mux`/`http` `HandleFunc`/`Handle` registrations with no method
+  restriction, and Go 1.22 `"POST /..."` method patterns) now fire
+  CSRF001 once, at the first registration (fixes #79). `gorilla/csrf`
+  (`csrf.Protect`) and `SameSite=Strict` session cookies stay clean,
+  as do GET-only routes and routes files that are never served; the
+  app-entrypoint gate from #265 applies. Go fixtures extended and
+  covered by selftest.
+- **PATH001 ported to Ruby (issue #206)** — `File.read` / `File.open` /
+  `File.write` / `File.foreach`, `IO.read` and `send_file` now fire
+  PATH001 (high) when the path argument is tainted or dynamically built
+  from user input, including parenthesised, command-style
+  (`send_file path`) and multi-line calls and `#{...}` interpolation.
+  Only the first (path) argument is checked, so tainted file *contents*
+  with a fixed path stay silent, as do fixed literals, `'..'` (PATH002's
+  territory), commented-out sinks and sinks named inside a string.
+  `send_data` is not a PATH001 sink: its first argument is file
+  contents, not a path. Ruby fixtures extended and covered by selftest.
+- **ERR001 ported to Ruby (fixes #284)** — `render json:` / `plain:` /
+  `status:` / `body:` and Sinatra `halt` now fire ERR001 (medium) when
+  they send exception details to the client (`e.message`,
+  `e.full_message`, `e.backtrace`, `e.to_s`, `$!.message` and friends,
+  including `rescue => error` bindings). Parenthesised calls,
+  multi-line calls and `#{...}` interpolation are covered; commented-out
+  renders, quoted examples and server-side-only logging stay silent, as
+  does a render followed by `;` and a separate log statement.
+  `CACHE_VERSION` is bumped 8 → 9 so caches written before this port
+  are rescanned.
+- **LDAP001 ported to Ruby (fixes #212)** — `Net::LDAP#search` with a
+  `filter:` built from user input — `#{...}` interpolation,
+  concatenation, a tainted variable, or a request parameter used
+  directly — now fires LDAP001 (high). Static filters and
+  `Net::LDAP::Filter.eq` (the library escapes the value) stay silent.
+  Ruby fixtures extended and covered by selftest.
+
+- **REDOS002 ported to Go (fixes #299)** — `regexp.Compile` /
+  `regexp.MustCompile` now fire REDOS002 (high) when the pattern is
+  built from user input — a tainted variable, a request parameter
+  used directly, concatenation, or `fmt.Sprintf`. A fixed literal
+  pattern stays clean, as does input wrapped in `regexp.QuoteMeta`
+  (the Go analogue of `re.escape()`). Go fixtures extended and
+  covered by selftest.
+
+- **REDOS002 ported to PHP (fixes #301)** — `preg_match` /
+  `preg_replace` / `preg_split` / `preg_grep` now fire REDOS002 (high)
+  when the pattern is built from user input — a tainted variable, a
+  request parameter used directly, concatenation, or double-quoted
+  interpolation. A fixed literal pattern stays clean, as does input
+  wrapped in `preg_quote()` (the PHP analogue of `re.escape()`). PHP
+  fixtures extended and covered by selftest.
+
+- **GitHub Action inputs for eight more scan flags (fixes #383)** —
+  `action.yml` now exposes `jobs`, `max-size`, `cache`, `diff`,
+  `write-baseline`, `html`, `junit` and `gitlab`, so a diff-only PR
+  scan and a parallel cached scan run through the action's inputs
+  alone. Every new input follows the existing pass-only-when-set
+  pattern (`SCAN_*` env vars, appended only when non-empty) and
+  defaults to current CLI behaviour (`--jobs 1`, `--max-size 1024`
+  when unset). README documents the new inputs with a diff-only PR
+  example and a parallel cached example, and the action-input
+  pinning test in selftest now covers all ten value inputs.
+- **TMO001 (Go)** — flags a Go HTTP server started with no timeouts
+  (fixes #93): bare `http.ListenAndServe` / `ListenAndServeTLS`, or an
+  `http.Server{...}` with no timeout fields, runs with zero read/write
+  timeouts, so a client that dribbles request headers holds a
+  connection forever (Slowloris). A Server with `ReadHeaderTimeout`
+  (or `ReadTimeout`) set stays clean; `WriteTimeout` or `IdleTimeout`
+  alone does not count. Review fixes: a zero-value
+  `var srv http.Server` is now flagged, negative timeout values fall
+  back to `ReadTimeout` instead of silencing the rule, and same-line
+  literals, assignments and declarations are judged by position.
+
+### Bug fixes
+
+- **CMD002 reports every sink on a line (fixes #386)** — only the
+  first `os.system()` / `os.popen()` / `subprocess` sink call on a
+  line was reported, so `os.system(a); os.system(b)` produced one
+  finding instead of two. The rule now examines every sink call on
+  the line (a shared paren/string-aware extractor backs both the
+  single- and multi-call forms), so each tainted sink fires with
+  its own taint note; an identical sink repeated on the line still
+  collapses to one finding, and a literal or fully `shlex.quote()`-
+  sanitised second sink stays silent. Review fixes: CMD001 reports
+  every `exec` / `spawn` sink on a line too (`exec(a); exec(b)` is
+  two CMD001 findings, completing the JavaScript half of the
+  issue); a sink nested inside another call's arguments is reported
+  (`os.popen(shlex.quote(os.popen(cmd).read()))` still flags the
+  inner sink); sink-shaped text in a string or comment stays silent;
+  and distinct same-line sinks with the same taint note keep
+  separate findings (each finding carries its call's argument text,
+  which the dedupe key now includes). `CACHE_VERSION` is bumped
+  14 → 15 so caches written before these fixes are rescanned. Known
+  limitation, unchanged: baselines still key on (rule, path,
+  snippet), so a pre-fix baseline for a line hides a newly reported
+  second sink on that same line — the same pre-existing behaviour
+  as any other rule reporting twice on one line.
+
+- **CMD002 honours shlex.quote() (fixes #385)** — `os.system()` /
+  `os.popen()` / `subprocess` with `shell=True` no longer flag a
+  command built solely from `shlex.quote()`-wrapped values, e.g.
+  `os.system(shlex.quote(user))` or `subprocess.run("ls " +
+  shlex.quote(user), shell=True)`, mirroring the `escapeshellarg()`
+  handling for PHP (issue #263). Partial sanitisation still fires
+  and names the unsanitised part (`os.system(shlex.quote(user) +
+  " " + other)` reports `sys.argv[2] -> system`), as does a
+  variable built only from literals and `shlex.quote()` calls
+  (`cmd = "ls " + shlex.quote(user)`). `CACHE_VERSION` is bumped
+  12 → 13 so caches written before this fix are rescanned.
+
+- **HDR001/CSRF001 only fire on app entrypoints (fixes #265)** —
+  the two app-config heuristics assessed the whole Express/Flask
+  app in a file, so they fired on any bare snippet or routes file
+  that created the app — identically on vulnerable and clean
+  samples in the benchmark corpus, where they were 3 of the 5
+  false-positive findings. They now run only when the file looks
+  like a served app entrypoint: the app is actually started
+  (`app.listen(...)` / `app.run(...)`), or the file is named
+  `app`/`server`/`index`/`main`/`wsgi`/`application`/`run`. The Go
+  branch already required a server setup line and is unchanged, as
+  is the Django `MIDDLEWARE` branch of CSRF001. The vuln fixtures
+  (`js_vuln.js`, `ts_vuln.ts/.mts/.cts`) gain an `app.listen(3000)`
+  line so they stay true entrypoints; `CACHE_VERSION` is bumped
+  7 → 8 so caches written before this fix are rescanned.
+
+- **DBG001 ported to Go (issue #76)** — the rule now flags the blank
+  `net/http/pprof` import, explicit `pprof.` handler registrations
+  and the `expvar` package's HTTP handler exposure, with Go-adapted
+  fix text (build-tag / flag-gate the debug server, or serve it on a
+  separate localhost-only listener). Go fixture coverage added to
+  `go_vuln.go`; clean Go fixtures stay silent.
+### Bug fixes
+
+- **Ruby `%Q{}` interpolated strings are tracked as formatted
+  strings (fixes #202)** — the formatted-string detection and
+  `Ctx.formatted_asof()` only recognised the double-quoted and
+  backtick forms, so `q = %Q{...#{...}}` followed by `User.where(q)`
+  was missed even though the identical double-quoted version fired
+  SQLI005. Both now reuse `_rb_interp_present()`, which already
+  knows `%Q` (any delimiter) and stays silent for `%q`, `%w` and
+  `%i`; `%x` and bare `%()` interpolate too, so they are tracked as
+  well. Fixtures and a dedicated selftest cover `%Q{}`, `%Q()`,
+  `%Q[]`, `%q{}` silence, and reassignment to a constant.
+  **Bot review on PR #250:** `_rb_statements()` now splits on `;`
+  and newlines outside string spans, so a `;` inside a `%Q`
+  literal (or a `;` delimiter) no longer splits the assignment
+  and a multi-line `%Q` assignment is one statement; a `#` on a
+  continuation line is string content, not a comment
+  (`_rb_code_text()`); `#{` preceded by an even run of backslashes
+  is live interpolation; `||=`/`&&=` follow Ruby truthiness —
+  `nil`/`false` lets `||=` assign, a truthy value lets `&&=`
+  assign, an unknown prior value is treated conservatively;
+  `=>` and `==` are not assignments; assignment text inside a
+  string literal (e.g. `puts 'q = "safe"'`) never clears state;
+  `@q`/`@@q`/`$q` are distinct from the bare local `q` (the taint
+  replay's destructuring skip no longer swallows the Ruby sigil
+  pattern, which used to clear the wrong variable); hash-literal
+  values are bound parameters, so a variable holding a hash stays
+  silent at `where()` even when tainted — but only when the hash
+  assignment sits at or above the sink's indent, and
+  `{...}[:key]` returns the stored value, not the hash; formatted
+  state is computed only through statements before the sink call
+  on its own line, and identical `where()` calls on one line are
+  deduped by call position, not argument text; `CACHE_VERSION`
+  bumped 15 → 16 so pre-fix caches are rescanned. Not fixed: a `%Q` (or `"..."`) interpolation whose
+  value is used as a non-string (e.g. `.length`) still flags —
+  that needs type knowledge the scanner does not have, and the
+  double-quoted form behaves the same way today.
 
 ### Fixes
 
@@ -147,6 +430,18 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
   with the same id-list semantics as the same-line form. The two forms
   stack, and an above-line comment reaches only the next line, so it
   never leaks onto findings two lines down.
+
+## Unreleased
+
+### New rules
+
+- **CRY006 (fixes #162)** — flags SHA-256/SHA-512 used for password
+  hashing (Python `hashlib.sha256`/`sha512`, JS
+  `createHash('sha256'|'sha512')`, Go `sha256.Sum256`/`sha512.Sum512`,
+  PHP `hash('sha256'|'sha512', …)`, Ruby `Digest::SHA256`/`SHA512`):
+  fast, unsalted hashes are the exact thing developers reach for after
+  "fixing" an MD5/SHA-1 finding. SHA-256 on non-password data (file
+  checksums, HMAC, cache keys) stays silent, as does `hash_hmac`.
 
 ## 1.3.0 — 2026-11-30
 
