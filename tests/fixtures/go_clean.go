@@ -2,9 +2,13 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -20,11 +24,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/csrf"
 )
 
 var db *sql.DB
+
+func fileChecksum(data []byte) [32]byte {
+	return sha256.Sum256(data) // safe: checksum of file data
+}
 
 func getUser(id string) {
 	db.Query("SELECT * FROM users WHERE id = $1", id) // parameterized
@@ -91,6 +101,17 @@ func secureClient() {
 
 // --- 2026 expansion: safe counterparts (must stay silent) ---
 var dateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`) // REDOS001-safe
+
+// REDOS002-safe: a fixed literal pattern and QuoteMeta-wrapped input stay silent.
+var fixedRe = regexp.MustCompile(`^\d+$`) // REDOS002-safe (literal)
+
+func searchUsersSafe(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	rx, _ := regexp.Compile(regexp.QuoteMeta(q)) // REDOS002-safe (escaped)
+	_ = rx
+	rx2, _ := regexp.Compile("^abc$") // REDOS002-safe (literal)
+	_ = rx2
+}
 
 func modernTLSClient() {
 	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}} // TLS002-safe
@@ -178,7 +199,13 @@ func serveSecure() {
 	http.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
 	})
-	log.Fatal(http.ListenAndServe(":8080", securityHeaders(http.DefaultServeMux)))
+	// TMO001-safe: timeouts set on the Server, so ListenAndServe is safe
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           securityHeaders(http.DefaultServeMux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 }
 
 // --- Issue #167: JWT002-safe Go counterparts ---
@@ -197,4 +224,118 @@ func parseVerified(t string, claims jwt.Claims, key []byte) {
 	}
 	_, _ = jwt.ParseWithClaims(t, claims, keyFunc) // JWT001-safe: real key func
 	_, _ = jwt.Parse(t, keyFunc) // JWT001-safe: real key func
+}
+
+// --- Issue #79: protected Go counterparts ---
+func protectedFormRoutes(r *gin.Engine) {
+	// gorilla token middleware: every mutating route gets a token
+	// check, so the POST below stays silent (the marker covers the
+	// whole file).
+	tokenMiddleware := csrf.Protect([]byte(os.Getenv("CSRF_KEY")))
+	r.Use(tokenMiddleware)
+	r.POST("/submit", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "saved")
+	}) // Issue #79-safe: token middleware
+}
+
+func setSessionCookie(w http.ResponseWriter) {
+	// Strict same-site session cookies are a defence on their own.
+	http.SetCookie(w, &http.Cookie{
+		Name:     "session",
+		Value:    "abc",
+		SameSite: http.SameSiteStrictMode,
+		Secure:   true,
+		HttpOnly: true,
+	}) // Issue #79-safe: strict same-site session cookie
+}
+
+// --- Issue #368: DOS001-safe bounded body reads ---
+func readBodyBounded(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // DOS001-safe
+	_ = body
+}
+
+func readBodyLimited(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20)) // DOS001-safe
+	_ = body
+}
+
+func readBodyReassigned(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, _ := io.ReadAll(r.Body) // DOS001-safe: bounded above
+	_ = body
+}
+
+// --- Issue #158-safe: guarded archive extraction stays silent ---
+func extractZipGuarded(archive, dest string) error {
+	r, err := zip.OpenReader(archive)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		path := filepath.Join(dest, f.Name)
+		if !strings.HasPrefix(filepath.Clean(path), filepath.Clean(dest)+string(os.PathSeparator)) {
+			return fmt.Errorf("illegal file path: %s", f.Name)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.Create(path)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		if _, err := io.Copy(out, rc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractTarGuarded(archive, dest string) error {
+	tf, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer tf.Close()
+	tr := tar.NewReader(tf)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(dest, hdr.Name)
+		if !strings.HasPrefix(filepath.Clean(path), filepath.Clean(dest)+string(os.PathSeparator)) {
+			return fmt.Errorf("illegal file path: %s", hdr.Name)
+		}
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		if _, err := io.Copy(out, tr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Issue #157: NOSQL001-safe Go counterparts ---
+func mongoLiteralFilter() {
+	// Literal filter: no input flows into the query, so it stays clean.
+	users.FindOne(context.Background(), bson.M{"_id": "507f1f77bcf86cd799439011"})
+}
+
+func mongoSafeFilter(w http.ResponseWriter, r *http.Request) {
+	// Filter rebuilt from a literal after a tainted build: only the
+	// latest assignment counts, so the tainted one does not leak.
+	username := r.FormValue("username")
+	filter := bson.M{"username": username}
+	filter = bson.M{"username": "fixed"}
+	users.FindOne(context.Background(), filter)
 }
