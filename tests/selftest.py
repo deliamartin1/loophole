@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -115,6 +116,45 @@ def scan_annotations(path, *extra):
          "--format", "annotations", "--no-color"] + list(extra),
         capture_output=True, text=True, cwd=ROOT)
     return proc.returncode, proc.stdout.splitlines()
+
+
+def scan_stdin(text, *extra):
+    """Run the scanner on piped stdin, return (exit_code, parsed JSON findings)."""
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        out = tmp.name
+    try:
+        cmd = [sys.executable, SCANNER, "scan", "-",
+               "--json", out, "--no-color"] + list(extra)
+        proc = subprocess.run(cmd, input=text, capture_output=True,
+                              text=True, cwd=ROOT)
+        with open(out) as fh:
+            data = json.load(fh)
+        return proc.returncode, data["findings"]
+    finally:
+        os.unlink(out)
+
+
+def run_scan_stdin(text, *extra):
+    """Run the scanner on piped stdin, return (CompletedProcess, parsed JSON report).
+
+    The JSON report is None when the scanner exits before writing one
+    (for example exit code 2 on a missing --stdin-lang); the process
+    result still carries the exit code and stderr.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        out = tmp.name
+    try:
+        proc = subprocess.run(
+            [sys.executable, SCANNER, "scan", "-",
+             "--json", out, "--no-color"] + list(extra),
+            input=text, capture_output=True, text=True, cwd=ROOT)
+        try:
+            with open(out) as fh:
+                return proc, json.load(fh)
+        except (OSError, ValueError):
+            return proc, None
+    finally:
+        os.unlink(out)
 # SARIF level values (SARIF 2.1.0, section 3.27.9). write_sarif only
 # emits "error" and "warning", but any of these is structurally valid.
 SARIF_LEVELS = {"error", "warning", "note", "none"}
@@ -161,11 +201,16 @@ def validate_sarif(sarif, testcase):
         fired <= set(rule_ids),
         "a result references a rule missing from driver rules: "
         f"{sorted(fired - set(rule_ids))}")
-    # every rule that fired carries full metadata on its driver entry
+    # every rule that fired carries full metadata on its driver entry;
+    # custom rules have no README anchor, so they carry no helpUri
+    # (issue #379) — SARIF leaves it optional.
     for rid in sorted(fired):
         entry = rule_by_id[rid]
-        for key in ("shortDescription", "fullDescription",
-                    "help", "helpUri", "defaultConfiguration"):
+        keys = ("shortDescription", "fullDescription",
+                "help", "defaultConfiguration")
+        if not entry.get("properties", {}).get("custom"):
+            keys += ("helpUri",)
+        for key in keys:
             testcase.assertIn(key, entry,
                               f"firing rule {rid}: missing {key}")
             if key in ("shortDescription", "fullDescription", "help"):
@@ -240,17 +285,17 @@ EXPECTED = {
                    "PROTO001", "NOSQL001", "REDIR001", "JWT002", "UPL001",
                    "REDOS001", "REDOS002", "LOG001", "ZIP001", "TLS002", "CRY001", "CRY005",
                    "LDAP001", "CSRF001", "HDR001", "DESER001", "DBG001",
-                   "CRY002", "CRY003", "SEC003", "SEC004", "XPATH001"},
+                   "CRY002", "CRY003", "SEC003", "SEC004", "XPATH001", "CRY006", "EVAL005"},
     "ts_vuln.ts": {"SQLI001", "SSRF001", "PATH001", "PATH002", "HDR001"},
     "ts_vuln.mts": {"SQLI001", "SSRF001", "PATH001", "PATH002", "HDR001"},
     "ts_vuln.cts": {"SQLI001", "SSRF001", "PATH001", "PATH002", "HDR001"},
     "py_vuln.py": {"SEC001", "SEC002", "SQLI002", "CMD002", "SSRF001", "TLS001",
-                   "PATH001", "EVAL001", "RAND002", "CRY001", "CRY002",
+                   "PATH001", "EVAL001", "EVAL006", "RAND002", "CRY001", "CRY002",
                    "AUTH001", "DBG001", "ERR001",
                    "DESER001", "NOSQL001", "XXE001", "REDIR001", "ZIP001",
                    "CSRF001", "UPL001", "REDOS001", "REDOS002", "JWT002", "TLS002",
                    "CRY005", "LOG001", "LDAP001", "HDR001", "XSS006",
-                   "CRY003", "CRY004", "XPATH001"},
+                   "CRY003", "CRY004", "XPATH001", "CRY006"},
     "py_suppress_next.py": {"EVAL001", "SEC001"},
     "mktemp_vuln.py": {"PATH003"},
     "tf_vuln.tf": {"TF001", "TF002", "TF003", "TF004"},
@@ -259,14 +304,16 @@ EXPECTED = {
                    "TLS004", "TLS002", "REDOS001", "LOG001", "XSS005", "AUTH001",
                    "HDR001", "UPL001", "CRY005", "ERR001", "CORS001", "JWT002",
                    "SSRF001", "PATH001", "PATH002",
-                   "CRY001", "CRY002", "SEC003", "SEC004", "REDIR001", "EVAL001", "JWT001"},
-    "go_bare_listen.go": {"HDR001", "SEC002"},
+                   "CRY001", "CRY002", "SEC003", "SEC004", "REDIR001", "EVAL001", "JWT001",
+                   "DBG001", "PPROF001", "REDOS002", "CSRF001", "CRY006", "DOS001", "TMO001",
+                   "ZIP001", "NOSQL001"},
+    "go_bare_listen.go": {"HDR001", "SEC002", "TMO001"},
     "php_vuln.php": {"SEC001", "SEC002", "SQLI004", "XSS004", "CMD004", "EVAL001", "EVAL003",
                      "CRY001", "CRY002", "SSRF001", "TLS001", "PATH001",
                      "DESER001", "XXE001", "REDIR001", "ZIP001", "UPL001",
-                     "REDOS001", "TLS002", "CRY005", "LOG001", "LDAP001",
+                     "REDOS001", "REDOS002", "TLS002", "CRY005", "LOG001", "LDAP001",
                      "RAND004", "JWT001", "JWT002", "NOSQL001", "ERR001", "CORS001", "DBG001",
-                     "CRY003", "CRY004", "SEC003", "SEC004", "PATH002", "XPATH001"},
+                     "CRY003", "CRY004", "SEC003", "SEC004", "PATH002", "XPATH001", "CRY006"},
     "mixed_vuln.py": {"SEC003", "SEC004", "SEC005", "PATH002", "CORS001",
                       "DBG001"},
     "v2_vuln.js": {"SSTI001", "COOKIE001", "TLS003", "CORS002", "CRLF001",
@@ -277,8 +324,14 @@ EXPECTED = {
                     "CMP001", "RAND004"},
     "v2_vuln.go": {"SSTI001", "CORS002", "CMP001", "XSS005"},
     "ruby_vuln.rb": {"CMD005", "EVAL004", "SQLI005", "DESER003", "RAND005", "CRY001", "CRY002", "MASS001",
-                     "DISP001", "REDIR001", "CLEAR001", "TLS001", "JWT002"},
+                     "DISP001", "REDIR001", "CLEAR001", "TLS001", "JWT002", "PATH001", "ERR001", "LDAP001", "TLS002", "TLS003", "CRLF001",
+                     "SEC001", "SEC002", "SEC003", "SEC004", "SEC005", "CRY006", "REDOS001"},
     "ruby_vuln.erb": {"CMD005", "SQLI005", "EVAL004", "DESER003", "RAND005"},
+    "cs_vuln.cs": {"CMD006", "SQLI006", "XSS008", "DESER004", "TLS005",
+                   "SEC001", "SEC002", "CRY001", "CRY002", "CRY003", "CRY006"},
+    "rs_vuln.rs": {"SEC001", "SEC002", "SEC003", "SEC004", "SEC005", "SEC006",
+                   "SQLI007", "CMD007", "TLS001", "CRY001", "CRY002", "CRY006",
+                   "PATH001", "PATH002", "REDOS001", "PERM001", "BIND001"},
 }
 
 # Same rules must fire for the alternate extensions as for their .php counterpart.
@@ -288,7 +341,9 @@ CLEAN = ["js_clean.js", "ts_clean.ts", "ts_clean.mts", "php_clean.phtml", "py_cl
          "php_clean.php", "all_clean.js", "v2_clean.js", "v2_clean.py",
          "v2_clean.php", "v2_clean.go", "mktemp_clean.py",
          "go_text_template_clean.go", "ruby_clean.rb", "ruby_clean.erb",
-         "ruby_redirect_clean.rb", "tf_clean.tf", "k8s_clean.yaml"]
+         "ruby_redirect_clean.rb", "tf_clean.tf", "k8s_clean.yaml",
+         "cs_clean.cs",
+         "rs_clean.rs"]
 
 
 class TestFixtures(unittest.TestCase):
@@ -342,6 +397,30 @@ class TestFixtures(unittest.TestCase):
                             self.assertNotIn(
                                 n, redir_hits,
                                 f"{name}:{n} fixed redirect must stay silent")
+                    # Each ERR001-marked line must fire on its own line.
+                    err001_hits = {f["line"] for f in findings
+                                   if f["rule_id"] == "ERR001"}
+                    for n, text in enumerate(lines, 1):
+                        if "# ERR001" in text:
+                            self.assertIn(
+                                n, err001_hits,
+                                f"{name}:{n} marked ERR001 but did not fire: "
+                                f"{text.strip()}")
+                    # Each CRLF001-marked line must fire on its own line,
+                    # and literal header values must stay silent.
+                    crlf_hits = {f["line"] for f in findings
+                                 if f["rule_id"] == "CRLF001"}
+                    for n, text in enumerate(lines, 1):
+                        if "# CRLF001" in text:
+                            self.assertIn(
+                                n, crlf_hits,
+                                f"{name}:{n} marked CRLF001 but did not fire: "
+                                f"{text.strip()}")
+                        if "headers['X-Static']" in text or \
+                                "response.headers['Content-Type']" in text:
+                            self.assertNotIn(
+                                n, crlf_hits,
+                                f"{name}:{n} literal header must stay silent")
 
     def test_clean_fixtures(self):
         for name in CLEAN:
@@ -368,6 +447,117 @@ class TestFixtures(unittest.TestCase):
         self.assertGreaterEqual(len(jwt_lines), 5,
                                 "Ruby JWT checks should catch each risky form")
 
+    def test_ruby_sec001_sec005_each_vulnerable_line(self):
+        """SEC001–SEC005 (issue #281): Ruby secret assignments fire on
+        their marked fixture lines — plain assignment, CONSTANT,
+        hash-key (`key:`) and hash-rocket (`:key =>`) forms, a private
+        key, an AKIA key and a high-entropy secret-named value."""
+        _code, findings = scan(os.path.join(FIX, "ruby_vuln.rb"))
+        with open(os.path.join(FIX, "ruby_vuln.rb"), encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for rule in ("SEC001", "SEC002", "SEC003", "SEC004", "SEC005"):
+            hits = {f["line"] for f in findings if f["rule_id"] == rule}
+            expected_lines = {
+                i for i, line in enumerate(lines, 1)
+                if "#" in line and rule in line.split("#", 1)[1]
+            }
+            self.assertTrue(
+                expected_lines.issubset(hits),
+                f"{rule} missing from fixture lines "
+                f"{sorted(expected_lines - hits)}")
+
+    def test_ruby_sec001_sec002_env_forms(self):
+        """SEC001/SEC002/SEC005 (issue #281, maintainer review on PR #350):
+        quoted-key hash rockets, bracket-index assignment and or-assign
+        fire; a hardcoded fallback after ENV[...] still fires SEC005;
+        a bare ENV read and a long ENV.fetch name stay clean."""
+        code = (
+            'API_KEY = "xK7mN2pQ9rT4vW8yZ1aB3cD5eF6gH0j"\n'                    # 1 SEC001
+            'opts = { :client_secret => "cs-live-8d7f6g5h4j3k2l1m0n9b" }\n'  # 2 SEC001
+            'opts = { "api_key" => "ak-live-7h6g5f4d3s2a1q0w9e" }\n'         # 3 SEC001
+            'config[:auth_token] = "tk-live-5r4e3w2q1a0s9d8f"\n'              # 4 SEC001
+            '@api_key ||= "ak-live-3e4r5t6y7u8i9o0p1a"\n'                      # 5 SEC001
+            'DB_PASSWORD = "Sup3r-S3cret-DB-Pass-99"\n'                        # 6 SEC002
+            'smtp = { password: "s3cr3t-p@ssw0rd-2024" }\n'                    # 7 SEC002
+            'config[:password] = "hunter2-hunter2"\n'                          # 8 SEC002
+            'api_key = ENV["API_KEY"] || "Zx9kQ2mV7pL4tR8wB3nF6yH1cJ5dG0sA"\n'  # 9 SEC005
+            'api_key = ENV["API_KEY"]\n'                                       # 10 clean
+            'secret_key = ENV.fetch("XK9fQ2mV7pL4tR8wB3nF6yH1cJ5dG0sA")\n'     # 11 clean
+            'api_secret = ENV.fetch("API_SECRET")\n'                            # 12 clean
+            'smtp = { password: "changeme", port: 25 }\n'                       # 13 clean
+        )
+        findings = self._scan_source(code, ".rb")
+        by_rule = {}
+        for f in findings:
+            by_rule.setdefault(f["rule_id"], []).append(f["line"])
+        self.assertEqual(sorted(by_rule.get("SEC001", [])), [1, 2, 3, 4, 5])
+        self.assertEqual(sorted(by_rule.get("SEC002", [])), [6, 7, 8])
+        self.assertIn(9, by_rule.get("SEC005", []))
+        flagged = {line for lines in by_rule.values() for line in lines}
+        self.assertFalse(flagged & {10, 11, 12, 13},
+                         f"clean lines flagged: {by_rule}")
+
+    def test_ruby_path001_each_vulnerable_call(self):
+        _code, findings = scan(os.path.join(FIX, "ruby_vuln.rb"))
+        path_lines = {f["line"] for f in findings
+                      if f["rule_id"] == "PATH001"}
+        with open(os.path.join(FIX, "ruby_vuln.rb"), encoding="utf-8") as fh:
+            lines = fh.readlines()
+        expected_lines = {
+            i for i, line in enumerate(lines, 1)
+            if "# PATH001" in line
+        }
+        self.assertTrue(expected_lines.issubset(path_lines),
+                        f"PATH001 missing from fixture lines {sorted(expected_lines - path_lines)}")
+        self.assertGreaterEqual(len(path_lines), 9,
+                                "Ruby PATH001 checks should catch each risky form")
+        self.assertEqual({f["severity"] for f in findings
+                          if f["rule_id"] == "PATH001"}, {"high"})
+
+    def test_ruby_path001(self):
+        """PATH001 (issue #206): Ruby file sinks fire on a tainted path
+        (variable, direct source, interpolation, concat, command-style
+        and multi-line calls) and stay silent on fixed literals, an
+        untainted variable, tainted file *contents* with a fixed path,
+        single-quoted interpolation, comments, sinks named inside a
+        string, '..' (PATH002's territory) and lookalike methods."""
+        code = (
+            "name = params[:file]\n"                            # 1
+            "File.read(name)\n"                                 # 2 PATH001 high
+            "File.open(params[:path], 'r').read\n"              # 3 PATH001 high
+            "IO.read(params[:doc])\n"                           # 4 PATH001 high
+            "send_file params[:download]\n"                     # 5 PATH001 high
+            "File.write(params[:out], \"hello\")\n"              # 6 PATH001 high
+            "File.foreach(params[:list]) { |l| puts l }\n"      # 7 PATH001 high
+            "File.read(\"uploads/#{params[:name]}\")\n"          # 8 PATH001 high
+            "File.read(\"uploads/\" + name)\n"                   # 9 PATH001 high
+            "File.read(\n"                                      # 10 PATH001 high
+            "  params[:path]\n"                                 # 11
+            ")\n"                                               # 12
+            "send_file(params[:dl], type: \"text/plain\")\n"     # 13 PATH001 high
+            "File.read name\n"                                  # 14 PATH001 high
+            "File.read(\"fixed/path.txt\")\n"                     # 15 silent (literal)
+            "path = \"static\"\n"                                # 16
+            "File.read(path)\n"                                  # 17 silent (untainted)
+            "File.write(\"fixed.txt\", params[:data])\n"          # 18 silent (fixed path)
+            "File.read('uploads/#{name}')\n"                    # 19 silent (single quotes)
+            "File.read(\"a\" + \"b\")\n"                          # 20 silent (literals)
+            "# File.read(params[:x])\n"                         # 21 silent (comment)
+            "example = \"File.read(params[:x])\"\n"              # 22 silent (in string)
+            "File.read(\"../\" + name)\n"                        # 23 silent (PATH002)
+            "File.readable?(params[:x])\n"                      # 24 silent (predicate)
+            "File.readlines(params[:x])\n"                      # 25 silent (not a sink)
+        )
+        findings = self._scan_source(code, ".rb")
+        path_lines = {f["line"] for f in findings
+                      if f["rule_id"] == "PATH001"}
+        self.assertEqual(path_lines, {2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14},
+                         "only tainted-path file sinks fire")
+        self.assertEqual({f["severity"] for f in findings
+                          if f["rule_id"] == "PATH001"}, {"high"})
+        self.assertEqual({f["line"] for f in findings}, path_lines,
+                         "the snippet must produce no other findings")
+
     def test_ruby_jwt002_interpolation_and_command_calls(self):
         code = (
             'plain = "JWT.decode(token, nil, false)"\n'
@@ -380,6 +570,40 @@ class TestFixtures(unittest.TestCase):
                      if f["rule_id"] == "JWT002"}
         self.assertEqual(jwt_lines, {2, 4},
                          "only executable interpolations and command calls fire")
+
+    def test_ruby_crlf001_bot_review_cases(self):
+        # Bot-review follow-up on PR #338: concatenation, shorthand
+        # interpolation, request-header copies, compound writes,
+        # multiline/heredoc values must fire; clean concatenations,
+        # validated picks, percent literals, literal words inside
+        # interpolation, and sinks inside strings must stay silent.
+        code = (
+            'x = "clean"\n'
+            '@path = params[:path]\n'
+            'headers[\'A\'] = "prefix" + params[:x] + "suffix"\n'
+            'headers[\'B\'] = "a" + x\n'
+            'headers[\'C\'] = "a" + "b"\n'
+            'headers[\'D\'] = "Hello #{ \'params\' }"\n'
+            'headers[\'E\'] = "Hello #@path"\n'
+            'headers[\'F\'] = %w[inline attachment].include?(params[:mode]) ? \'inline\' : \'attachment\'\n'
+            'headers[\'G\'] = %(nosniff)\n'
+            'headers[\'H\'] = request.headers[\'X-Orig\']\n'
+            'headers[\'I\'] = "safe #{name}"\n'
+            'example = "headers[\'J\'] = params[:x]"\n'
+            'headers[\'K\'] ||= params[:x]\n'
+            'headers[\'L\'] += params[:x]\n'
+            'headers[\'M\'] =\n'
+            '  params[:x]\n'
+            'headers[\'N\'] = <<~NOTE\n'
+            '  Hello #{params[:name]}\n'
+            'NOTE\n'
+            'headers[\'O\'] = "prefix" + x\n'
+        )
+        findings = self._scan_source(code, ".rb")
+        crlf_lines = {f["line"] for f in findings
+                      if f["rule_id"] == "CRLF001"}
+        self.assertEqual(crlf_lines, {3, 7, 10, 13, 14, 15, 17},
+                         "only tainted header values should fire")
 
     def test_ruby_jwt002_limits_options_to_key_and_algorithm_values(self):
         code = (
@@ -507,8 +731,8 @@ class TestFixtures(unittest.TestCase):
         self.assertTrue(results, "SARIF has no results")
         self.assertTrue(all("ruleId" in r for r in results))
         # every rule carries full metadata, not just the ones that fired
-        self.assertEqual(len(rules), 100, "SARIF should list all 100 rules")
-        self.assertEqual(len({r["id"] for r in rules}), 100,
+        self.assertEqual(len(rules), 112, "SARIF should list all 112 rules")
+        self.assertEqual(len({r["id"] for r in rules}), 112,
                          "SARIF rule IDs must be unique")
         for rule in rules:
             with self.subTest(rule=rule["id"]):
@@ -526,7 +750,7 @@ class TestFixtures(unittest.TestCase):
                                 f"{rule['id']}: empty help")
                 self.assertEqual(
                     rule["helpUri"],
-                    "https://github.com/rootsiemen/loophalt#rule-"
+                    "https://github.com/loophalt/loophalt#rule-"
                     + rule["id"].lower())
                 self.assertIn(rule["defaultConfiguration"]["level"],
                               ("error", "warning"))
@@ -542,10 +766,10 @@ class TestFixtures(unittest.TestCase):
         with workflow-command escaping, and exit code unchanged."""
         code, lines = scan_annotations(os.path.join(FIX, "py_vuln.py"))
         self.assertEqual(code, 1)
-        self.assertEqual(len(lines), 59)
+        self.assertEqual(len(lines), 63)
         errors = [l for l in lines if l.startswith("::error ")]
         warnings = [l for l in lines if l.startswith("::warning ")]
-        self.assertEqual(len(errors), 42)
+        self.assertEqual(len(errors), 46)
         self.assertEqual(len(warnings), 17)
         for line in lines:
             self.assertRegex(
@@ -562,7 +786,7 @@ class TestFixtures(unittest.TestCase):
             lines)
         # medium findings become ::warning, e.g. DBG001
         self.assertIn(
-            f"::warning file={fixture},line=85,title=DBG001::"
+            f"::warning file={fixture},line=93,title=DBG001::"
             "Debug mode enabled — app.run(debug=True)  # DBG001",
             lines)
         # no unescaped % may survive: every % starts %25, %0D or %0A
@@ -579,7 +803,7 @@ class TestFixtures(unittest.TestCase):
         code, lines = scan_annotations(os.path.join(FIX, "py_vuln.py"),
                                        "--severity", "high")
         self.assertEqual(code, 1)
-        self.assertEqual(len(lines), 42)
+        self.assertEqual(len(lines), 46)
         self.assertFalse(any(l.startswith("::warning ") for l in lines))
 
     def test_severity_filters_whole_run(self):
@@ -736,17 +960,17 @@ class TestFixtures(unittest.TestCase):
                     validate_sarif(doc, self)
 
     def test_sarif_zero_findings_full_rules(self):
-        """A clean scan (0 results) still lists all 100 rules with full        descriptions and help links (issue #7)."""
+        """A clean scan (0 results) still lists all 112 rules with full        descriptions and help links (issue #7)."""
         code, sarif = scan_sarif(os.path.join(FIX, "py_clean.py"))
         self.assertEqual(code, 0)
         rules = sarif["runs"][0]["tool"]["driver"]["rules"]
         self.assertEqual(sarif["runs"][0]["results"], [])
-        self.assertEqual(len(rules), 100)
+        self.assertEqual(len(rules), 112)
         self.assertTrue(all(
             r.get("fullDescription", {}).get("text", "").strip()
             and r.get("help", {}).get("text", "").strip()
             and r.get("helpUri", "").startswith(
-                "https://github.com/rootsiemen/loophalt#rule-")
+                "https://github.com/loophalt/loophalt#rule-")
             for r in rules),
             "0-finding SARIF must still carry full rule metadata")
 
@@ -762,6 +986,52 @@ class TestFixtures(unittest.TestCase):
                    if "rule-" + r["id"].lower() not in anchors]
         self.assertFalse(missing,
                          f"README has no anchor for: {missing}")
+
+    def test_sarif_custom_rule_has_no_dead_help_uri(self):
+        """Issue #379: a custom rule has no README anchor, so its
+        SARIF card must not carry a helpUri pointing at one, and its
+        JSON finding must not carry an empty-string cwe; built-in
+        rules in the same report keep their helpUri."""
+        cfg = {"custom_rules": [{
+            "id": "ACME001", "severity": "high",
+            "languages": ["py"],
+            "pattern": r"acme_(exec|eval)\s*\(",
+            "title": "Banned acme exec helper",
+            "why": "acme_exec runs its argument as code.",
+            "fix": "Use the safe acme.run() helper instead."}]}
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(os.path.join(FIX, "custom_rule_vuln.py"),
+                        os.path.join(d, "app.py"))
+            with open(os.path.join(d, ".loophalt.json"), "w") as fh:
+                json.dump(cfg, fh)
+            _code, findings = scan(d)
+            acme = [f for f in findings if f["rule_id"] == "ACME001"]
+            self.assertEqual(len(acme), 1,
+                             f"ACME001 should fire once: {findings}")
+            self.assertNotIn(
+                "cwe", acme[0],
+                "custom-rule JSON finding must not carry an empty cwe")
+            _code, sarif = scan_sarif(d)
+            rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+            card = [r for r in rules if r["id"] == "ACME001"]
+            self.assertEqual(len(card), 1,
+                             "SARIF should carry one ACME001 rule card")
+            self.assertTrue(card[0]["properties"]["custom"])
+            self.assertNotIn(
+                "helpUri", card[0],
+                "custom-rule SARIF card must not link at a dead "
+                "README anchor")
+            builtin = [r for r in rules if r["id"] != "ACME001"]
+            self.assertTrue(all("helpUri" in r for r in builtin),
+                            "built-in rules must keep their helpUri")
+            with open(os.path.join(ROOT, "README.md")) as fh:
+                readme = fh.read()
+            anchors = set(re.findall(r'<a name="(rule-[a-z0-9]+)">',
+                                     readme))
+            dead = [r["id"] for r in rules
+                    if "helpUri" in r
+                    and "rule-" + r["id"].lower() not in anchors]
+            self.assertFalse(dead, f"dead helpUri anchors: {dead}")
 
     def test_readme_rule_severities_match_explain(self):
         """README rule-table severities match `--explain` for every rule
@@ -887,12 +1157,143 @@ class TestFixtures(unittest.TestCase):
                           f"--fix-dry missing suggestion for {name}:\n"
                           + proc.stdout)
 
+    def test_fix_dry_issue_145(self):
+        """#145: --fix-dry suggestions for RAND004, TLS003, COOKIE001
+        and JWT002 — each case asserts the exact suggested line."""
+        cases = {
+            "a.php": ("$token = mt_rand(0, 999999);\n",
+                      "$token = random_int(0, 999999);"),
+            "b.php": ("$otp = rand(100000, 999999);\n",
+                      "$otp = random_int(100000, 999999);"),
+            "c.py": ("ctx.verify_mode = ssl.CERT_NONE\n",
+                     "ctx.verify_mode = ssl.CERT_REQUIRED"),
+            "d.py": ("ctx.check_hostname = False\n",
+                     "ctx.check_hostname = True"),
+            "e.py": ("ctx = ssl._create_unverified_context()\n",
+                     "ctx = ssl.create_default_context()"),
+            "f.js": ("const opts = { strictSSL: false };\n",
+                     "const opts = { strictSSL: true };"),
+            "g.js": ("process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';\n",
+                     "process.env.NODE_TLS_REJECT_UNAUTHORIZED = '1';"),
+            "h.php": ("curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);\n",
+                      "curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);"),
+            "i.php": ("$opts = ['verify' => false];\n",
+                      "$opts = ['verify' => true];"),
+            "j.py": ("SESSION_COOKIE_HTTPONLY = False\n",
+                     "SESSION_COOKIE_HTTPONLY = True"),
+            "k.php": ("setcookie('session', $sid, ['httponly' => false]);\n",
+                      "setcookie('session', $sid, ['httponly' => true]);"),
+            "l.php": ("setcookie('session', $sid, ['httponly' => true, "
+                      "'secure' => false]);\n",
+                      "setcookie('session', $sid, ['httponly' => true, "
+                      "'secure' => true]);"),
+            "m.py": ('resp.set_cookie("session", "abc123")\n',
+                     'resp.set_cookie("session", "abc123", httponly=True)'),
+            "r.py": ('resp.set_cookie("session", "abc123", httponly=True, '
+                     'secure=False)\n',
+                     'resp.set_cookie("session", "abc123", httponly=True, '
+                     'secure=True)'),
+            "n.py": ('payload = jwt.decode(tok, "secret", '
+                     'algorithms=["none"])\n',
+                     'payload = jwt.decode(tok, os.environ["JWT_SECRET"], '
+                     'algorithms=["HS256"])'),
+            "o.js": ("const t = jwt.verify(token, 'secret', "
+                     "{ algorithms: ['HS256'] });\n",
+                     "const t = jwt.verify(token, process.env.JWT_SECRET, "
+                     "{ algorithms: ['HS256'] });"),
+            "p.php": ("$t = JWT::encode($payload, 'secret', 'HS256');\n",
+                      "$t = JWT::encode($payload, getenv('JWT_SECRET'), "
+                      "'HS256');"),
+            "q.py": ('data = jwt.decode(tok, key, '
+                     'options={"verify_signature": False})\n',
+                     'data = jwt.decode(tok, key, '
+                     'options={"verify_signature": True})'),
+            "s.rb": ("resp = HTTParty.get(url, verify: false)\n",
+                     "resp = HTTParty.get(url, verify: true)"),
+            "t.rb": ("body = URI.open(url, ssl_verify_mode: "
+                     "OpenSSL::SSL::VERIFY_NONE).read\n",
+                     "body = URI.open(url, ssl_verify_mode: "
+                     "OpenSSL::SSL::VERIFY_PEER).read"),
+        }
+        for name, (src, expected) in cases.items():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                target = os.path.join(tmpdir, name)
+                with open(target, "w") as fh:
+                    fh.write(src)
+                proc = subprocess.run(
+                    [sys.executable, SCANNER, "scan", target,
+                     "--fix-dry", "--no-color"],
+                    capture_output=True, text=True, cwd=ROOT)
+            self.assertIn(expected, proc.stdout,
+                          f"--fix-dry missing suggestion for {name}:\n"
+                          + proc.stdout)
+
+    def test_fix_dry_issue_145_no_arg_rand(self):
+        # random_int() with no arguments is a fatal error, so a bare
+        # rand() for a token must get no suggestion at all. (The
+        # finding's own "fix:" text mentions random_int, so assert on
+        # the dry-run summary line instead of the word itself.)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "a.php")
+            with open(target, "w") as fh:
+                fh.write("$token = rand();\n")
+            proc = subprocess.run(
+                [sys.executable, SCANNER, "scan", target,
+                 "--fix-dry", "--no-color"],
+                capture_output=True, text=True, cwd=ROOT)
+        self.assertIn("No safe mechanical fixes suggested",
+                      proc.stdout,
+                      "--fix-dry suggested a fix for bare rand():\n"
+                      + proc.stdout)
+
+    def test_fix_dry_issue_145_fixtures(self):
+        """#145: the same four rules produce correct diffs on the
+        shipped vulnerable fixtures."""
+        cases = {
+            "v2_vuln.php": [
+                "$otp = random_int(100000, 999999);",
+                "curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);",
+                "setcookie('session', $sid, ['httponly' => true]);",
+                "setcookie('session', $sid, ['httponly' => true, "
+                "'secure' => true]);",
+            ],
+            "v2_vuln.py": [
+                "ctx.verify_mode = ssl.CERT_REQUIRED",
+                "ctx.check_hostname = True",
+                'resp.set_cookie("session", "abc123", httponly=True)',
+                'resp.set_cookie("session", "abc123", httponly=True, '
+                'secure=True)',
+            ],
+            "v2_vuln.js": [
+                "process.env.NODE_TLS_REJECT_UNAUTHORIZED = '1';",
+            ],
+            "php_vuln.php": [
+                "$token = random_int(0, 999999);",
+                "$weakToken = JWT::encode($payload, "
+                "getenv('JWT_SECRET'), 'HS256');",
+            ],
+            "py_vuln.py": [
+                'payload = jwt.decode(tok, os.environ["JWT_SECRET"], '
+                'algorithms=["HS256"])',
+            ],
+        }
+        for name, expected_lines in cases.items():
+            target = os.path.join(FIX, name)
+            proc = subprocess.run(
+                [sys.executable, SCANNER, "scan", target,
+                 "--fix-dry", "--no-color"],
+                capture_output=True, text=True, cwd=ROOT)
+            for expected in expected_lines:
+                self.assertIn(expected, proc.stdout,
+                              f"--fix-dry missing suggestion in {name} "
+                              f"for: {expected}\n" + proc.stdout)
+
     def test_rules_list(self):
         proc = subprocess.run(
             [sys.executable, SCANNER, "scan", "--rules", "."],
             capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("100 rules total", proc.stdout)
+        self.assertIn("112 rules total", proc.stdout)
         total = re.search(r"\b(\d+) rules total\b", proc.stdout)
         self.assertIsNotNone(total, "--rules output has no rule count")
         with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as fh:
@@ -907,8 +1308,9 @@ class TestFixtures(unittest.TestCase):
 
     def test_rules_json_schema(self):
         """`scan --rules --json` emits a valid JSON catalogue (issue
-        #149): one object per rule with id, languages, severity, title
-        and help_uri, in the same order as the plain --rules list."""
+        #149): one object per rule with id, languages, severity, title,
+        cwe and help_uri, in the same order as the plain --rules list,
+        with the CWE matching the plain listing (issue #378)."""
         with tempfile.TemporaryDirectory() as tmp:
             out_path = os.path.join(tmp, "rules.json")
             proc = subprocess.run(
@@ -924,6 +1326,8 @@ class TestFixtures(unittest.TestCase):
             capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(plain.returncode, 0)
         ids = re.findall(r"^([A-Z]+\d{3}) ", plain.stdout, re.MULTILINE)
+        plain_cwe = dict(re.findall(r"^([A-Z]+\d{3})\s+(CWE-\d+)\s",
+                                     plain.stdout, re.MULTILINE))
         self.assertIsInstance(catalogue, list)
         self.assertEqual(len(catalogue), len(ids),
                          "JSON catalogue does not cover every --rules rule")
@@ -933,31 +1337,36 @@ class TestFixtures(unittest.TestCase):
             with self.subTest(rule=entry.get("id")):
                 self.assertEqual(set(entry),
                                  {"id", "languages", "severity", "title",
-                                  "help_uri"})
+                                  "cwe", "help_uri"})
                 self.assertIsInstance(entry["languages"], list)
                 self.assertTrue(entry["languages"])
                 self.assertIn(entry["severity"],
                               ("critical", "high", "medium"))
                 self.assertTrue(entry["title"])
+                self.assertEqual(entry["cwe"], plain_cwe.get(entry["id"]),
+                                 "JSON catalogue CWE differs from --rules")
                 self.assertEqual(
                     entry["help_uri"],
-                    "https://github.com/rootsiemen/loophalt#rule-"
+                    "https://github.com/loophalt/loophalt#rule-"
                     + entry["id"].lower())
 
-    def test_action_config_baseline_inputs(self):
-        """action.yml exposes config/baseline inputs (issue #148) and
-        passes them to the scanner only when set."""
+    def test_action_inputs(self):
+        """action.yml exposes config/baseline inputs (issue #148) plus
+        jobs/max-size/cache/diff/write-baseline/html/junit/gitlab
+        (issue #383), and passes each to the scanner only when set."""
         with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as fh:
             action = fh.read()
         proc = subprocess.run(
             [sys.executable, SCANNER, "scan", "--help"],
             capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(proc.returncode, 0)
-        # CLI help text per flag, with wrapped lines joined.
+        # CLI help text per flag, with wrapped lines joined. The
+        # metavar varies (FILE / N / KB / REF) and some help text
+        # starts on the following line (--write-baseline).
         help_lines = proc.stdout.splitlines()
         cli_help = {}
         for i, line in enumerate(help_lines):
-            m = re.match(r"  (--[a-z-]+) FILE\s+(.*)$", line)
+            m = re.match(r"  (--[a-z-]+) (?:FILE|N|KB|REF)\s*(.*)$", line)
             if not m:
                 continue
             parts = [m.group(2)]
@@ -967,7 +1376,15 @@ class TestFixtures(unittest.TestCase):
                 parts.append(cont.strip())
             cli_help[m.group(1)] = " ".join(parts)
         for name, flag in (("config", "--config"),
-                           ("baseline", "--baseline")):
+                           ("baseline", "--baseline"),
+                           ("jobs", "--jobs"),
+                           ("max-size", "--max-size"),
+                           ("cache", "--cache"),
+                           ("diff", "--diff"),
+                           ("write-baseline", "--write-baseline"),
+                           ("html", "--html"),
+                           ("junit", "--junit"),
+                           ("gitlab", "--gitlab")):
             # Input declared with an empty-string default ("not passed").
             block = re.search(rf"^  {name}:\n((?:    .*\n)+)", action,
                               re.MULTILINE)
@@ -985,21 +1402,76 @@ class TestFixtures(unittest.TestCase):
                 " ".join(cli_words[:6]).lower()),
                 f"{name} description does not match CLI help")
             # Env-var indirection, passed through only when non-empty.
-            env = f"SCAN_{name.upper()}: ${{{{ inputs.{name} }}}}"
+            env_name = "SCAN_" + name.upper().replace("-", "_")
+            env = f"{env_name}: ${{{{ inputs.{name} }}}}"
             self.assertIn(env, action,
                           f"action.yml does not wire inputs.{name} to an env var")
-            self.assertIn(f'if [ -n "$SCAN_{name.upper()}" ]; then',
+            self.assertIn(f'if [ -n "${env_name}" ]; then',
                           action,
                           f"{name} is not passed only when non-empty")
-            self.assertIn(f'args+=({flag} "$SCAN_{name.upper()}")', action,
+            self.assertIn(f'args+=({flag} "${env_name}")', action,
                           f"{name} is not appended to the scanner args")
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
             readme = fh.read()
-        for name in ("config", "baseline"):
+        for name in ("config", "baseline", "jobs", "max-size", "cache",
+                     "diff", "write-baseline", "html", "junit", "gitlab"):
             self.assertIn(f"`{name}`", readme,
                           f"README does not document the {name} input")
         self.assertIn("baseline: loophalt-baseline.json", readme,
                       "README has no baseline-adoption example")
+        self.assertIn("diff: origin/main", readme,
+                      "README has no diff-only PR scan example")
+        self.assertIn('jobs: "4"', readme,
+                      "README has no parallel cached scan example")
+
+    @unittest.skipUnless(shutil.which("bash"), "GitHub Action requires bash")
+    def test_action_scan_distinguishes_errors_from_findings(self):
+        """Execute the action's scan script: usage errors stop it, findings do not."""
+        with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as fh:
+            action = fh.read()
+        block = re.search(r"(?m)^      run: \|\n((?:        .*\n|\n)+)", action)
+        self.assertIsNotNone(block)
+        script = "\n".join(line[8:] for line in block.group(1).splitlines())
+        script = script.replace("${{ github.action_path }}", "$LOOPHALT_ACTION_PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = os.path.join(tmp, "clean with spaces $(touch injected).py")
+            with open(clean, "w", encoding="utf-8") as fh:
+                fh.write("value = 1\n")
+            rows = (("missing", os.path.join(tmp, "missing"), 2),
+                    ("clean", clean, 0),
+                    ("findings", os.path.join(FIX, "py_vuln.py"), 1),
+                    ("no-python", clean, 127))
+            bash = shutil.which("bash")
+            for name, path, scanner_code in rows:
+                with self.subTest(name=name):
+                    work = os.path.join(tmp, name + "-run")
+                    os.mkdir(work)
+                    output = os.path.join(work, "outputs")
+                    env = dict(os.environ)
+                    env.update({key: "" for key in re.findall(
+                        r"(?m)^        (SCAN_[A-Z_]+):", action)})
+                    env.update(SCAN_PATH=path, SCAN_SEVERITY="medium",
+                               SCAN_FAIL_ON="high", GITHUB_OUTPUT=output,
+                               LOOPHALT_ACTION_PATH=ROOT)
+                    if name == "no-python":
+                        env["PATH"] = work
+                    proc = subprocess.run(
+                        [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                        cwd=work, env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, scanner_code if scanner_code > 1 else 0,
+                                     proc.stdout + proc.stderr)
+                    with open(output, encoding="utf-8") as fh:
+                        outputs = fh.read()
+                    self.assertIn(f"exit_code={scanner_code}\n", outputs)
+                    self.assertEqual(os.path.isfile(os.path.join(work, "loophalt-results.sarif")),
+                                     scanner_code in (0, 1))
+                    self.assertFalse(os.path.exists(os.path.join(work, "injected")))
+                    if scanner_code > 1:
+                        self.assertIn(f"::error::Loophalt scan failed (exit {scanner_code})", proc.stdout)
+                        self.assertTrue(proc.stderr)
+                        self.assertNotIn("found security issues", proc.stdout)
+                    if scanner_code == 2:
+                        self.assertIn("no such file or directory", proc.stderr)
 
     def test_explain_every_rule(self):
         """--explain works for every ID from --rules: non-empty
@@ -1009,8 +1481,8 @@ class TestFixtures(unittest.TestCase):
             capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(proc.returncode, 0)
         ids = sorted(set(re.findall(r"\b[A-Z]+\d{3}\b", proc.stdout)))
-        self.assertEqual(len(ids), 100,
-                         "--rules should list 100 rule IDs")
+        self.assertEqual(len(ids), 112,
+                         "--rules should list 112 rule IDs")
         for rid in ids:
             with self.subTest(rule=rid):
                 proc = subprocess.run(
@@ -1101,6 +1573,342 @@ class TestFixtures(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_issue265_app_config_entrypoint_only(self):
+        """Issue #265: HDR001/CSRF001 are app-level heuristics — they
+        must stay silent on a bare Express/Flask snippet or routes file
+        that only creates the app and defines routes, and fire once the
+        file looks like a served app entrypoint (the app is started, or
+        the file is named app/server/index/...). The same gate applies
+        to the Go branch of CSRF001 (issue #79)."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+        js_bare = ("const express = require('express');\n"
+                   "const app = express();\n"
+                   "app.get('/', (req, res) => res.send('ok'));\n"
+                   "app.post('/login', (req, res) => res.send('ok'));\n")
+        py_bare = ("from flask import Flask\n"
+                   "app = Flask(__name__)\n"
+                   "@app.route('/login', methods=['POST'])\n"
+                   "def login():\n"
+                   "    return 'ok'\n")
+        go_bare = ("package main\n"
+                   "import (\n"
+                   "\t\"fmt\"\n"
+                   "\t\"log\"\n"
+                   "\t\"net/http\"\n"
+                   ")\n"
+                   "func submitForm(w http.ResponseWriter, "
+                   "r *http.Request) {\n"
+                   "\tfmt.Fprint(w, \"saved\")\n"
+                   "}\n"
+                   "func main() {\n"
+                   "\thttp.HandleFunc(\"/submit\", submitForm)\n"
+                   "}\n")
+        go_started = go_bare.replace(
+            "\thttp.HandleFunc(\"/submit\", submitForm)\n",
+            "\thttp.HandleFunc(\"/submit\", submitForm)\n"
+            "\tlog.Fatal(http.ListenAndServe(\":8080\", nil))\n")
+        # (suffix, source, entrypoint file name or None, rules expected)
+        cases = [
+            (".js", js_bare, None, set()),
+            (".js", js_bare + "app.listen(3000);\n", None,
+             {"HDR001", "CSRF001"}),
+            (".js", js_bare, "app.js", {"HDR001", "CSRF001"}),
+            (".py", py_bare, None, set()),
+            (".py", py_bare + "app.run()\n", None,
+             {"HDR001", "CSRF001"}),
+            (".py", py_bare, "app.py", {"HDR001", "CSRF001"}),
+            # subprocess.run() is not the app being served
+            (".py", py_bare + "import subprocess\n"
+             "subprocess.run(['true'])\n", None, set()),
+            # Go: a bare net/http registration fires HDR001 (any Go
+            # server setup does) but CSRF001 needs a served entrypoint
+            (".go", go_bare, None, {"HDR001"}),
+            (".go", go_started, None, {"HDR001", "CSRF001"}),
+            (".go", go_bare, "main.go", {"HDR001", "CSRF001"}),
+        ]
+        for suffix, source, name, want in cases:
+            if name is None:
+                with tempfile.NamedTemporaryFile(
+                        suffix=suffix, mode="w", delete=False) as tmp:
+                    tmp.write(source)
+                    path = tmp.name
+            else:
+                tmpdir = tempfile.mkdtemp()
+                path = os.path.join(tmpdir, name)
+                with open(path, "w") as fh:
+                    fh.write(source)
+            try:
+                got = {f.rule_id for f in loophalt.scan_file(path)
+                       if f.rule_id in ("HDR001", "CSRF001")}
+                self.assertEqual(
+                    got, want,
+                    f"{suffix} name={name or '(random)'}: expected "
+                    f"{sorted(want)}, got {sorted(got)}:\n{source}")
+            finally:
+                os.unlink(path)
+                if name is not None:
+                    os.rmdir(os.path.dirname(path))
+
+    def test_issue368_dos001_unbounded_body_read(self):
+        """Issue #368: DOS001 — io.ReadAll / ioutil.ReadAll on a
+        request body (r.Body, req.Body, c.Request.Body) fires, while
+        the two bounded idioms (http.MaxBytesReader / io.LimitReader
+        wrapping the read, or the body reassigned to a bounded reader)
+        and ReadAll of a non-body value stay silent."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+
+        def dos_findings(src):
+            with tempfile.NamedTemporaryFile(
+                    suffix=".go", mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                return [f for f in loophalt.scan_file(path)
+                        if f.rule_id == "DOS001"]
+            finally:
+                os.unlink(path)
+
+        header = ("package main\n\nimport (\n\t\"io\"\n"
+                  "\t\"io/ioutil\"\n\t\"net/http\"\n\t\"os\"\n)\n\n")
+        # (source fragment, expected DOS001 hit count)
+        cases = [
+            ("func h(w http.ResponseWriter, r *http.Request) {\n"
+             "\tbody, _ := io.ReadAll(r.Body)\n\t_ = body\n}\n", 1),
+            ("func h(w http.ResponseWriter, req *http.Request) {\n"
+             "\tbody, _ := io.ReadAll(req.Body)\n\t_ = body\n}\n", 1),
+            ("func h(c *ginContext) {\n"
+             "\tbody, _ := io.ReadAll(c.Request.Body)\n\t_ = body\n}\n", 1),
+            ("func h(w http.ResponseWriter, r *http.Request) {\n"
+             "\tbody, _ := ioutil.ReadAll(r.Body)\n\t_ = body\n}\n", 1),
+            # bounded inline: both safe idioms from the issue
+            ("func h(w http.ResponseWriter, r *http.Request) {\n"
+             "\tbody, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))\n"
+             "\t_ = body\n}\n", 0),
+            ("func h(w http.ResponseWriter, r *http.Request) {\n"
+             "\tbody, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))\n"
+             "\t_ = body\n}\n", 0),
+            # body reassigned to a bounded reader before the read
+            ("func h(w http.ResponseWriter, r *http.Request) {\n"
+             "\tr.Body = http.MaxBytesReader(w, r.Body, 1<<20)\n"
+             "\tbody, _ := io.ReadAll(r.Body)\n\t_ = body\n}\n", 0),
+            # not a request body: reading a file stays silent
+            ("func f() {\n"
+             "\tf, _ := os.Open(\"data.txt\")\n"
+             "\tbody, _ := io.ReadAll(f)\n\t_ = body\n}\n", 0),
+        ]
+        for src, want in cases:
+            found = dos_findings(header + src)
+            self.assertEqual(
+                len(found), want,
+                f"DOS001 expected {want} hit(s), got {len(found)} for:\n{src}")
+            if want:
+                self.assertEqual(found[0].severity, "medium",
+                                 "DOS001 must be medium")
+
+    def test_csrf001_go(self):
+        """Issue #79: CSRF001 Go port — a served Go app that registers
+        state-changing handlers fires once, at the first registration;
+        gin/chi POST, chi .Method("PUT"/"DELETE"), mux HandleFunc, Go
+        1.22 "POST /..." patterns and bare registrations with no method
+        restriction all count, while GET-only routes, a token-middleware
+        marker, a strict same-site cookie marker, and a routes file
+        that is never served stay silent."""
+        served = ("package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n"
+                  "\t\"net/http\"\n\t\"os\"\n)\n\n"
+                  "func submitForm(w http.ResponseWriter, "
+                  "r *http.Request) {\n\tfmt.Fprint(w, \"saved\")\n}\n\n")
+        serve = ("\nfunc main() {\n"
+                 "\tlog.Fatal(http.ListenAndServe(\":8080\", nil))\n}\n")
+        # (source, text the single hit must land on, or None = silent)
+        cases = [
+            (served + "func routes(r *gin.Engine) {\n"
+             "\tr.POST(\"/submit\", submitForm)\n}\n" + serve,
+             "r.POST(\"/submit\", submitForm)"),
+            (served + "func routes(r chi.Router) {\n"
+             "\tr.Post(\"/submit\", submitForm)\n"
+             "\tr.Method(\"PUT\", \"/update\", submitForm)\n}\n" + serve,
+             "r.Post(\"/submit\", submitForm)"),
+            (served + "func routes(r chi.Router) {\n"
+             "\tr.Method(\"DELETE\", \"/remove\", submitForm)\n}\n" + serve,
+             "r.Method(\"DELETE\", \"/remove\", submitForm)"),
+            (served + "func routes(mux *mux.Router) {\n"
+             "\tmux.HandleFunc(\"/update\", submitForm)\n"
+             "\thttp.HandleFunc(\"POST /api/delete\", submitForm)\n}\n"
+             + serve,
+             "mux.HandleFunc(\"/update\", submitForm)"),
+            (served + "func routes() {\n"
+             "\thttp.Handle(\"/submit\", submitForm)\n}\n" + serve,
+             "http.Handle(\"/submit\", submitForm)"),
+            (served + "func routes(mux *mux.Router) {\n"
+             "\tmux.HandleFunc(\"/submit\", submitForm)"
+             ".Methods(\"GET\", \"POST\")\n}\n" + serve,
+             ".Methods(\"GET\", \"POST\")"),
+            # GET-only routes stay silent
+            (served + "func routes(r *gin.Engine, mux *mux.Router) {\n"
+             "\tr.GET(\"/info\", submitForm)\n"
+             "\tr.Get(\"/users\", submitForm)\n"
+             "\tr.Method(\"GET\", \"/info\", submitForm)\n"
+             "\thttp.HandleFunc(\"GET /ok\", submitForm)\n"
+             "\tmux.HandleFunc(\"/info\", submitForm).Methods(\"GET\")\n"
+             "}\n" + serve,
+             None),
+            # token middleware marker covers the whole file
+            (served + "func routes(r *gin.Engine) {\n"
+             "\ttokenMiddleware := csrf.Protect("
+             "[]byte(os.Getenv(\"CSRF_KEY\")))\n"
+             "\tr.Use(tokenMiddleware)\n"
+             "\tr.POST(\"/submit\", submitForm)\n}\n" + serve,
+             None),
+            # strict same-site session cookie marker covers the file
+            (served + "func setSession(w http.ResponseWriter) {\n"
+             "\thttp.SetCookie(w, &http.Cookie{Name: \"session\", "
+             "Value: \"abc\", SameSite: http.SameSiteStrictMode, "
+             "Secure: true, HttpOnly: true})\n}\n\n"
+             "func routes(r *gin.Engine) {\n"
+             "\tr.POST(\"/submit\", submitForm)\n}\n" + serve,
+             None),
+            # routes file that is never served: no entrypoint
+            ("package main\n\n"
+             "func routes(r *gin.Engine) {\n"
+             "\tr.POST(\"/submit\", submitForm)\n}\n",
+             None),
+        ]
+        for source, want in cases:
+            findings = self._scan_source(source, ".go")
+            hits = [f for f in findings if f["rule_id"] == "CSRF001"]
+            lines = source.splitlines()
+            if want is None:
+                self.assertEqual(
+                    hits, [],
+                    "CSRF001 must stay silent, got "
+                    f"{[(f['rule_id'], f['line']) for f in hits]}:\n{source}")
+            else:
+                self.assertEqual(
+                    len(hits), 1,
+                    "CSRF001 must fire exactly once, got "
+                    f"{[(f['rule_id'], f['line']) for f in hits]}:\n{source}")
+                hit_line = lines[hits[0]["line"] - 1]
+                self.assertIn(
+                    want, hit_line,
+                    "CSRF001 hit the wrong line "
+                    f"(want {want!r} on {hit_line!r}):\n{source}")
+
+    def test_zip001_go(self):
+        """Issue #158: ZIP001 Go port — os.Create / os.OpenFile /
+        os.WriteFile whose path is built from a zip/tar member name
+        (f.Name, hdr.Name, or a variable assigned from one) fires
+        once per sink when the file uses archive/zip or archive/tar;
+        a guarded extraction (filepath.Clean + destination-prefix
+        check), a fixed output path, a file with no archive import,
+        and a member name named only in a comment stay silent."""
+        head = ("package main\n\nimport (\n\t\"archive/tar\"\n"
+                "\t\"archive/zip\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n"
+                "\t\"path/filepath\"\n\t\"strings\"\n)\n\n")
+        # (source, text the single hit must land on, or None = silent)
+        cases = [
+            (head + "func extractZip(archive, dest string) {\n"
+             "\tzr, _ := zip.OpenReader(archive)\n"
+             "\tdefer zr.Close()\n"
+             "\tfor _, f := range zr.File {\n"
+             "\t\trc, _ := f.Open()\n"
+             "\t\tout, _ := os.Create(filepath.Join(dest, f.Name))\n"
+             "\t\tio.Copy(out, rc)\n\t}\n}\n",
+             "os.Create(filepath.Join(dest, f.Name))"),
+            (head + "func extractTar(archive, dest string) {\n"
+             "\ttf, _ := os.Open(archive)\n"
+             "\tdefer tf.Close()\n"
+             "\ttr := tar.NewReader(tf)\n"
+             "\tfor {\n"
+             "\t\thdr, err := tr.Next()\n"
+             "\t\tif err == io.EOF {\n\t\t\tbreak\n\t\t}\n"
+             "\t\tout, _ := os.OpenFile(filepath.Join(dest, hdr.Name), "
+             "os.O_CREATE|os.O_WRONLY, 0644)\n"
+             "\t\tio.Copy(out, tr)\n\t}\n}\n",
+             "os.OpenFile(filepath.Join(dest, hdr.Name)"),
+            (head + "func extractZipNamed(archive, dest string) {\n"
+             "\tzr, _ := zip.OpenReader(archive)\n"
+             "\tdefer zr.Close()\n"
+             "\tfor _, f := range zr.File {\n"
+             "\t\tname := f.Name\n"
+             "\t\trc, _ := f.Open()\n"
+             "\t\tdata, _ := io.ReadAll(rc)\n"
+             "\t\t_ = os.WriteFile(filepath.Join(dest, name), data, 0644)\n"
+             "\t}\n}\n",
+             "os.WriteFile(filepath.Join(dest, name)"),
+            # path built with fmt.Sprintf from a member name
+            (head + "func extractZipFmt(archive, dest string) {\n"
+             "\tzr, _ := zip.OpenReader(archive)\n"
+             "\tdefer zr.Close()\n"
+             "\tfor _, f := range zr.File {\n"
+             "\t\tout, _ := os.Create(fmt.Sprintf(\"%s/%s\", dest, f.Name))\n"
+             "\t\t_ = out\n\t}\n}\n",
+             "os.Create(fmt.Sprintf("),
+            # sink call split across lines still fires on its first line
+            (head + "func extractZipSplit(archive, dest string) {\n"
+             "\tzr, _ := zip.OpenReader(archive)\n"
+             "\tdefer zr.Close()\n"
+             "\tfor _, f := range zr.File {\n"
+             "\t\tout, _ := os.Create(\n"
+             "\t\t\tfilepath.Join(dest, f.Name))\n"
+             "\t\t_ = out\n\t}\n}\n",
+             "out, _ := os.Create("),
+            # guarded extraction: Clean + prefix check stays silent
+            (head + "func extractZipGuarded(archive, dest string) error {\n"
+             "\tr, err := zip.OpenReader(archive)\n"
+             "\tif err != nil {\n\t\treturn err\n\t}\n"
+             "\tdefer r.Close()\n"
+             "\tfor _, f := range r.File {\n"
+             "\t\tpath := filepath.Join(dest, f.Name)\n"
+             "\t\tif !strings.HasPrefix(filepath.Clean(path), "
+             "filepath.Clean(dest)+string(os.PathSeparator)) {\n"
+             "\t\t\treturn fmt.Errorf(\"illegal path\")\n\t\t}\n"
+             "\t\tout, err := os.Create(path)\n"
+             "\t\t_ = out\n\t\t_ = err\n\t}\n\treturn nil\n}\n",
+             None),
+            # fixed output path in a zip-using file stays silent
+            (head + "func extractZipFixed(archive, dest string) {\n"
+             "\tzr, _ := zip.OpenReader(archive)\n"
+             "\tdefer zr.Close()\n"
+             "\tfor _, f := range zr.File {\n"
+             "\t\t_ = f\n"
+             "\t\tout, _ := os.Create(filepath.Join(dest, \"fixed.txt\"))\n"
+             "\t\t_ = out\n\t}\n}\n",
+             None),
+            # no archive import: member-shaped code is not an extraction
+            ("package main\n\nimport (\n\t\"os\"\n"
+             "\t\"path/filepath\"\n)\n\n"
+             "func writeNamed(dest, name string) {\n"
+             "\t_ = os.Create(filepath.Join(dest, name))\n}\n",
+             None),
+            # member name named only in a comment stays silent
+            (head + "func extractZipComment(archive, dest string) {\n"
+             "\t// f.Name is validated by the caller before this runs\n"
+             "\tout, _ := os.Create(filepath.Join(dest, \"fixed.txt\"))\n"
+             "\t_ = out\n}\n",
+             None),
+        ]
+        for source, want in cases:
+            findings = self._scan_source(source, ".go")
+            hits = [f for f in findings if f["rule_id"] == "ZIP001"]
+            lines = source.splitlines()
+            if want is None:
+                self.assertEqual(
+                    hits, [],
+                    "ZIP001 must stay silent, got "
+                    f"{[(f['rule_id'], f['line']) for f in hits]}:\n{source}")
+            else:
+                self.assertEqual(
+                    len(hits), 1,
+                    "ZIP001 must fire exactly once, got "
+                    f"{[(f['rule_id'], f['line']) for f in hits]}:\n{source}")
+                hit_line = lines[hits[0]["line"] - 1]
+                self.assertIn(
+                    want, hit_line,
+                    "ZIP001 hit the wrong line "
+                    f"(want {want!r} on {hit_line!r}):\n{source}")
+
     def test_dedupe_identical_findings(self):
         """Issue #55: a rule double-emitting the same finding on one
         line must be reported once across text, JSON and SARIF outputs,
@@ -1116,7 +1924,7 @@ class TestFixtures(unittest.TestCase):
                 kw.get("path", "app.py"), kw.get("line", 3),
                 kw.get("snippet", 'API_KEY = "sk-live-" + "abcdef1234567890"'),
                 kw.get("why", "why"), kw.get("fix", "fix"),
-                kw.get("taint"))
+                kw.get("taint"), kw.get("cwe"))
         dup = mk()
         less_severe = mk(severity="medium")
         more_severe = mk(severity="critical")
@@ -1140,6 +1948,26 @@ class TestFixtures(unittest.TestCase):
                          f"dedupe collapsed the wrong findings: "
                          f"{[(f.rule_id, f.line, f.title, f.taint) for f in deduped]}")
         self.assertIs(deduped[0], dup, "first occurrence must be kept")
+        # --- same rule/line/message, different CWE: kept separate -----
+        # CRY004 reports a CBC IV as CWE-329 and a GCM nonce as
+        # CWE-323; without the CWE in the key the second finding on
+        # the same line collapses into the first.
+        cbc = mk(rule_id="CRY004", title="Hardcoded IV",
+                 snippet="createCipheriv('aes-256-cbc', k, iv)",
+                 cwe="CWE-329")
+        gcm = mk(rule_id="CRY004", title="Hardcoded IV",
+                 snippet="createCipheriv('aes-256-cbc', k, iv)",
+                 cwe="CWE-323")
+        cwe_split = loophalt._dedupe_findings([
+            cbc, gcm,
+            mk(rule_id="CRY004", title="Hardcoded IV",
+               snippet="createCipheriv('aes-256-cbc', k, iv)",
+               cwe="CWE-329"),  # exact duplicate of cbc: dropped
+        ])
+        self.assertEqual(len(cwe_split), 2,
+                         "findings with different CWEs must not collapse")
+        self.assertEqual([f.cwe for f in cwe_split],
+                         ["CWE-329", "CWE-323"])
         # --- integration: scan_path collapses a double-emit ----------
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "vuln.py")
@@ -1171,6 +1999,20 @@ class TestFixtures(unittest.TestCase):
                 {loophalt._baseline_key(f) for f in doubled},
                 {loophalt._baseline_key(f) for f in baseline},
                 "baseline keys must be unchanged by dedupe")
+            # --- end to end: CBC + GCM on one line stay separate -----
+            with tempfile.TemporaryDirectory() as tmp2:
+                target2 = os.path.join(tmp2, "cry.js")
+                with open(target2, "w") as fh:
+                    fh.write(
+                        "const a = crypto.createCipheriv('aes-256-cbc', k, "
+                        "'0011223344556677'); const b = "
+                        "crypto.createCipheriv('aes-256-gcm', k, "
+                        "'0011223344556677');\n")
+                found, _ = loophalt.scan_path(tmp2, [])
+                cry = [f for f in found if f.rule_id == "CRY004"]
+                self.assertEqual(
+                    sorted(f.cwe for f in cry), ["CWE-323", "CWE-329"],
+                    "CBC and GCM findings on one line must both survive dedupe")
             # --- every output format sees the finding once -----------
             import io
             from contextlib import redirect_stdout
@@ -1215,6 +2057,7 @@ class TestFixtures(unittest.TestCase):
             self.assertEqual(proc.returncode, 0,
                              proc.stdout + proc.stderr)
             self.assertEqual(data["findings"], [])
+            self.assertEqual(data["summary"]["files_scanned"], 0)
             self.assertEqual(data["summary"]["skipped"], 2)
             self.assertEqual(data["summary"]["ignored"], 0)
             self.assertIn("2 file(s) skipped (binary or oversized)",
@@ -1225,6 +2068,7 @@ class TestFixtures(unittest.TestCase):
             self.assertEqual(code, 1,
                              "SEC001 must be flagged when scanned")
             self.assertTrue(data["findings"])
+            self.assertEqual(data["summary"]["files_scanned"], 1)
             self.assertEqual(data["summary"]["skipped"], 1)
 
     def test_utf16_source_is_scanned_not_skipped(self):
@@ -1975,6 +2819,991 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(string_only, [],
                          "string-only JWT calls must stay silent")
 
+    def test_issue93_go_server_timeouts(self):
+        """Issue #93: TMO001 pins the three server shapes — bare
+        ListenAndServe flags, a Server struct with ReadHeaderTimeout
+        stays silent, a Server struct with no timeout fields flags
+        (at the Serve call, or at the struct when there is none) —
+        plus the maintainer repros: a configured Server must not
+        silence a separate bare server in the same file, and a zero
+        timeout (ReadTimeout: 0) counts as no timeout."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+
+        def tmo_findings(src):
+            with tempfile.NamedTemporaryFile(
+                    suffix=".go", mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                return [f for f in loophalt.scan_file(path)
+                        if f.rule_id == "TMO001"]
+            finally:
+                os.unlink(path)
+
+        bare = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tlog.Fatal(http.ListenAndServe(\":8080\", nil))\n"
+            "}\n")
+        self.assertEqual(len(bare), 1,
+                         "bare ListenAndServe must fire exactly once")
+        self.assertEqual(bare[0].line, 9,
+                         "bare ListenAndServe must report at its line")
+        self.assertEqual(bare[0].severity, "medium",
+                         "TMO001 must be medium")
+
+        tls_bare = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tlog.Fatal(http.ListenAndServeTLS(\":8443\", \"c.pem\", "
+            "\"k.pem\", nil))\n"
+            "}\n")
+        self.assertEqual(len(tls_bare), 1,
+                         "bare ListenAndServeTLS must fire exactly once")
+        self.assertEqual(tls_bare[0].line, 9)
+
+        configured = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tHandler: http.DefaultServeMux,\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(configured, [],
+                         "Server with ReadHeaderTimeout must stay silent")
+
+        no_timeouts = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\", "
+            "Handler: http.DefaultServeMux}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(no_timeouts), 1,
+                         "Server with no timeout fields must fire once")
+        self.assertEqual(no_timeouts[0].line, 10,
+                         "timeout-less Server must report at its Serve "
+                         "call")
+
+        struct_only = tmo_findings(
+            "package main\n"
+            "\n"
+            "import \"net/http\"\n"
+            "\n"
+            "var srv = &http.Server{Addr: \":8080\"}\n")
+        self.assertEqual(len(struct_only), 1,
+                         "timeout-less Server with no Serve call must "
+                         "fire once")
+        self.assertEqual(struct_only[0].line, 5,
+                         "timeout-less Server must report at the struct")
+
+        idle_only = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tIdleTimeout: 30 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(idle_only), 1,
+                         "IdleTimeout alone must not count as a timeout")
+
+        comment_only = tmo_findings(
+            "package main\n"
+            "\n"
+            "// We used to call http.ListenAndServe(\":8080\", nil) here;\n"
+            "// the server is managed elsewhere now.\n"
+            "func main() {}\n")
+        self.assertEqual(comment_only, [],
+                         "ListenAndServe named only in a comment must "
+                         "stay silent")
+
+        # Maintainer repro (PR #254): a configured Server must not
+        # silence a separate bare ListenAndServe in the same file.
+        mixed_listen = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tgo srv.ListenAndServe()\n"
+            "\tlog.Fatal(http.ListenAndServe(\":8081\", nil))\n"
+            "}\n")
+        self.assertEqual(len(mixed_listen), 1,
+                         "configured Server + bare ListenAndServe must "
+                         "fire exactly once")
+        self.assertEqual(mixed_listen[0].line, 15,
+                         "mixed file must report at the bare "
+                         "ListenAndServe line")
+
+        # Same, but the bare server is a second Server literal.
+        mixed_literal = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tgo srv.ListenAndServe()\n"
+            "\tbare := &http.Server{Addr: \":8081\"}\n"
+            "\tlog.Fatal(bare.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(mixed_literal), 1,
+                         "configured Server + bare Server literal must "
+                         "fire exactly once")
+        self.assertEqual(mixed_literal[0].line, 16,
+                         "mixed file must report at the bare Server's "
+                         "Serve call")
+
+        # Zero timeouts count as unconfigured (maintainer repro, cf.
+        # DOS001 #129): ReadTimeout: 0 is the same exposure as no
+        # field at all.
+        zero_timeout = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadTimeout: 0,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(zero_timeout), 1,
+                         "ReadTimeout: 0 must fire exactly once")
+        self.assertEqual(zero_timeout[0].line, 13,
+                         "zero-timeout Server must report at its Serve "
+                         "call")
+
+        zero_expr = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 0 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(zero_expr), 1,
+                         "ReadHeaderTimeout: 0 * time.Second must fire "
+                         "exactly once")
+
+    def test_tmo001_bot_review_fixes(self):
+        """TMO001 bot-review follow-ups (PR #254): WriteTimeout-only
+        still fires, func ListenAndServe declarations stay silent,
+        URLs in strings survive comment stripping, block comments and
+        multi-line raw strings do not false-positive, http.Serve /
+        ServeTLS count as server starts, post-literal timeout
+        assignments configure the server, nested timeout fields do
+        not silence the outer server, and aliased net/http imports
+        are recognised. Second round (rebased head): zero-value var
+        declarations, unqualified calls with no import, negative
+        timeouts, declarations sharing a line with a real call, two
+        literals on one line, and same-line timeout assignments."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+
+        def tmo_findings(src):
+            with tempfile.NamedTemporaryFile(
+                    suffix=".go", mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                return [f for f in loophalt.scan_file(path)
+                        if f.rule_id == "TMO001"]
+            finally:
+                os.unlink(path)
+
+        # WriteTimeout alone does not stop slow request headers.
+        write_only = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tWriteTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(write_only), 1,
+                         "WriteTimeout-only must still fire")
+        self.assertEqual(write_only[0].line, 14)
+
+        # A func declaration named ListenAndServe is not a server.
+        decl_only = tmo_findings(
+            "package main\n"
+            "\n"
+            "func ListenAndServe() {}\n"
+            "\n"
+            "func main() {}\n")
+        self.assertEqual(decl_only, [],
+                         "func ListenAndServe declaration must stay "
+                         "silent")
+        decl_plus_call = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func ListenAndServe() {}\n"
+            "\n"
+            "func main() {\n"
+            "\tlog.Fatal(http.ListenAndServe(\":8080\", nil))\n"
+            "}\n")
+        self.assertEqual(len(decl_plus_call), 1,
+                         "declaration + real bare call must fire once")
+        self.assertEqual(decl_plus_call[0].line, 11)
+
+        # A // inside a URL string must not truncate the line.
+        url_line = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tlog.Print(\"https://example.com\"); "
+            "log.Fatal(http.ListenAndServe(\":8080\", nil))\n"
+            "}\n")
+        self.assertEqual(len(url_line), 1,
+                         "ListenAndServe after a URL string on the same "
+                         "line must fire")
+        self.assertEqual(url_line[0].line, 9)
+
+        # Block comments and multi-line raw strings hide their text.
+        block_comment = tmo_findings(
+            "package main\n"
+            "\n"
+            "/*\n"
+            "http.ListenAndServe(\":8080\", nil)\n"
+            "*/\n"
+            "func main() {}\n")
+        self.assertEqual(block_comment, [],
+                         "ListenAndServe inside a /* */ comment must "
+                         "stay silent")
+        after_block = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "/* old server\n"
+            "http.ListenAndServe(\":8080\", nil)\n"
+            "*/\n"
+            "func main() {\n"
+            "\tlog.Fatal(http.ListenAndServe(\":8081\", nil))\n"
+            "}\n")
+        self.assertEqual(len(after_block), 1,
+                         "real call after a block comment must fire")
+        self.assertEqual(after_block[0].line, 12)
+        raw_string = tmo_findings(
+            "package main\n"
+            "\n"
+            "var s = `first line\n"
+            "http.ListenAndServe(\":8080\", nil)\n"
+            "still in the string`\n"
+            "\n"
+            "func main() {}\n")
+        self.assertEqual(raw_string, [],
+                         "ListenAndServe on the middle line of a "
+                         "multi-line raw string must stay silent")
+
+        # http.Serve / ServeTLS start servers too.
+        serve_bare = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tl, _ := net.Listen(\"tcp\", \":8080\")\n"
+            "\tlog.Fatal(http.Serve(l, nil))\n"
+            "}\n")
+        self.assertEqual(len(serve_bare), 1,
+                         "bare http.Serve must fire exactly once")
+        self.assertEqual(serve_bare[0].line, 11)
+        serve_configured = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tl, _ := net.Listen(\"tcp\", \":8080\")\n"
+            "\tlog.Fatal(srv.Serve(l))\n"
+            "}\n")
+        self.assertEqual(serve_configured, [],
+                         "Serve on a configured Server must stay silent")
+        serve_bare_var = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\"}\n"
+            "\tl, _ := net.Listen(\"tcp\", \":8080\")\n"
+            "\tlog.Fatal(srv.Serve(l))\n"
+            "}\n")
+        self.assertEqual(len(serve_bare_var), 1,
+                         "Serve on a bare Server must fire exactly once")
+        self.assertEqual(serve_bare_var[0].line, 12)
+        serve_other = tmo_findings(
+            "package main\n"
+            "\n"
+            "func main() {\n"
+            "\tgrpcServer.Serve(lis)\n"
+            "}\n")
+        self.assertEqual(serve_other, [],
+                         "Serve on an unknown (non-HTTP) receiver must "
+                         "stay silent")
+
+        # A timeout assigned after the literal still configures it.
+        post_assign = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\"}\n"
+            "\tsrv.ReadHeaderTimeout = 5 * time.Second\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(post_assign, [],
+                         "post-literal ReadHeaderTimeout assignment must "
+                         "stay silent")
+        post_assign_zero = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\"}\n"
+            "\tsrv.ReadTimeout = 0\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(post_assign_zero), 1,
+                         "post-literal zero assignment must still fire")
+        self.assertEqual(post_assign_zero[0].line, 12)
+
+        # A timeout field on a nested struct is not the Server's.
+        nested = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tHandler: &MyHandler{ReadTimeout: 5 * time.Second},\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(nested), 1,
+                         "nested timeout field must not silence the "
+                         "outer Server")
+        self.assertEqual(nested[0].line, 14)
+
+        # Aliased net/http imports are recognised.
+        aliased_ok = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\th \"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &h.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(aliased_ok, [],
+                         "aliased h.Server with a timeout must stay "
+                         "silent")
+        aliased_bare = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\th \"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tlog.Fatal(h.ListenAndServe(\":8080\", nil))\n"
+            "}\n")
+        self.assertEqual(len(aliased_bare), 1,
+                         "aliased bare h.ListenAndServe must fire")
+        self.assertEqual(aliased_bare[0].line, 9)
+        aliased_single = tmo_findings(
+            "package main\n"
+            "\n"
+            "import h \"net/http\"\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &h.Server{\n"
+            "\t\tAddr: \":8080\",\n"
+            "\t\tReadHeaderTimeout: 5 * time.Second,\n"
+            "\t}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(aliased_single, [],
+                         "single-line aliased import with a configured "
+                         "Server must stay silent")
+
+        # Second-round CodeRabbit fixes (PR #254, rebased head):
+        # zero-value var declarations, unqualified calls with no
+        # import, negative timeouts, declarations sharing a line
+        # with a real call, two literals on one line, and same-line
+        # timeout assignments.
+        var_serve = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tvar srv http.Server\n"
+            "\tl, _ := net.Listen(\"tcp\", \":8080\")\n"
+            "\tlog.Fatal(srv.Serve(l))\n"
+            "}\n")
+        self.assertEqual(len(var_serve), 1,
+                         "Serve on a zero-value var Server must fire")
+        self.assertEqual(var_serve[0].line, 12)
+        var_listen = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tvar srv http.Server\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(var_listen), 1,
+                         "ListenAndServe on a zero-value var Server "
+                         "must fire")
+        self.assertEqual(var_listen[0].line, 10)
+        var_configured = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tvar srv http.Server\n"
+            "\tsrv.ReadHeaderTimeout = 5 * time.Second\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(var_configured, [],
+                         "zero-value var Server with a timeout "
+                         "assignment must stay silent")
+        var_unstarted = tmo_findings(
+            "package main\n"
+            "\n"
+            "import \"net/http\"\n"
+            "\n"
+            "var srv http.Server\n")
+        self.assertEqual(len(var_unstarted), 1,
+                         "zero-value var Server with no start call "
+                         "must fire at the declaration")
+        self.assertEqual(var_unstarted[0].line, 5)
+
+        # An unqualified ListenAndServe with no net/http import is a
+        # local helper, not http's.
+        unqualified_local = tmo_findings(
+            "package main\n"
+            "\n"
+            "func ListenAndServe() {}\n"
+            "\n"
+            "func main() {\n"
+            "\tListenAndServe(\":8080\", nil)\n"
+            "}\n")
+        self.assertEqual(unqualified_local, [],
+                         "unqualified ListenAndServe with no net/http "
+                         "import must stay silent")
+        unqualified_dot = tmo_findings(
+            "package main\n"
+            "\n"
+            "import . \"net/http\"\n"
+            "\n"
+            "func main() {\n"
+            "\tListenAndServe(\":8080\", nil)\n"
+            "}\n")
+        self.assertEqual(len(unqualified_dot), 1,
+                         "unqualified ListenAndServe with a dot-import "
+                         "must fire")
+        self.assertEqual(unqualified_dot[0].line, 6)
+
+        # A negative timeout falls back to ReadTimeout in Go, so it
+        # only counts when ReadTimeout is set too.
+        negative_rht = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\", "
+            "ReadHeaderTimeout: -1}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(negative_rht), 1,
+                         "ReadHeaderTimeout: -1 must fire exactly once")
+        self.assertEqual(negative_rht[0].line, 10)
+        negative_rht_mult = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\", "
+            "ReadHeaderTimeout: -1 * time.Second}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(negative_rht_mult), 1,
+                         "ReadHeaderTimeout: -1 * time.Second must fire")
+        self.assertEqual(negative_rht_mult[0].line, 11)
+        negative_fallback = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\", "
+            "ReadHeaderTimeout: -1, ReadTimeout: 5 * time.Second}\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(negative_fallback, [],
+                         "negative ReadHeaderTimeout with a positive "
+                         "ReadTimeout must stay silent")
+        negative_assign = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\"}\n"
+            "\tsrv.ReadHeaderTimeout = -1\n"
+            "\tlog.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(negative_assign), 1,
+                         "post-literal negative assignment must still "
+                         "fire")
+        self.assertEqual(negative_assign[0].line, 11)
+
+        # A real call after a func declaration on the same line.
+        decl_body_call = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func ListenAndServe() { "
+            "log.Fatal(http.ListenAndServe(\":8080\", nil)) }\n")
+        self.assertEqual(len(decl_body_call), 1,
+                         "call inside a same-line declaration body "
+                         "must fire")
+        self.assertEqual(decl_body_call[0].line, 8)
+        decl_semi_call = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            ")\n"
+            "\n"
+            "func ListenAndServe() {}; "
+            "log.Fatal(http.ListenAndServe(\":8080\", nil))\n")
+        self.assertEqual(len(decl_semi_call), 1,
+                         "call after a same-line declaration must fire")
+        self.assertEqual(decl_semi_call[0].line, 8)
+
+        # Two Server literals on one line: each keeps its own var.
+        two_literals = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\ta := &http.Server{Addr: \":8080\"}; "
+            "b := &http.Server{Addr: \":8081\", "
+            "ReadHeaderTimeout: 5 * time.Second}\n"
+            "\tlog.Fatal(a.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(len(two_literals), 1,
+                         "bare first literal on a shared line must "
+                         "fire exactly once")
+        self.assertEqual(two_literals[0].line, 11,
+                         "shared-line literals must report at the "
+                         "bare Server's call, not the literal line")
+
+        # A timeout assigned on the same line, before the call.
+        same_line_assign = tmo_findings(
+            "package main\n"
+            "\n"
+            "import (\n"
+            "\t\"log\"\n"
+            "\t\"net/http\"\n"
+            "\t\"time\"\n"
+            ")\n"
+            "\n"
+            "func main() {\n"
+            "\tsrv := &http.Server{Addr: \":8080\"}; "
+            "srv.ReadHeaderTimeout = 5 * time.Second; "
+            "log.Fatal(srv.ListenAndServe())\n"
+            "}\n")
+        self.assertEqual(same_line_assign, [],
+                         "same-line timeout assignment before the "
+                         "start call must stay silent")
+
+    def test_issue43_rust(self):
+        """Issue #43: Rust support — detection, taint sources, and core
+        sink rules. env::args() / stdin taint flows into Command::new
+        (CMD007), query/execute (SQLI007) and fs sinks (PATH001/002);
+        format!-built queries fire; parameterized ($1 / ?) and literal
+        queries, literal commands and literal -c args stay silent; the
+        reqwest / md5 / sha1 / sha256 / regex / bind / set_mode shapes
+        fire only on their vulnerable form. Bot-review fixes on PR
+        #406: extractor params, stdin buffers, lifetimes, format!
+        propagation, turbofish / as_str / concat SQL, cmd /C and
+        array-form shell args, token hashing, and the literal guard
+        (a tainted name inside a string is inert text)."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+
+        def rs_findings(src, rule=None):
+            with tempfile.NamedTemporaryFile(
+                    suffix=".rs", mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                out = loophalt.scan_file(path)
+                return [f for f in out if rule is None or f.rule_id == rule]
+            finally:
+                os.unlink(path)
+
+        header = ("use std::process::Command;\n\nfn main() {\n")
+        footer = "}\n"
+
+        cmd = rs_findings(
+            header +
+            '    let cmd = std::env::args().nth(1).unwrap();\n'
+            '    Command::new("sh").arg("-c").arg(cmd).output().unwrap();\n'
+            '    Command::new(cmd).output().unwrap();\n'
+            '    Command::new("ls").arg("-la").output().unwrap();\n'
+            '    Command::new("sh").arg("-c").arg("ls -la").output().unwrap();\n'
+            + footer, "CMD007")
+        self.assertEqual(len(cmd), 2,
+                         "CMD007 must fire twice (sh -c + tainted program)")
+        by_line = {f.line: f for f in cmd}
+        self.assertEqual(by_line[5].severity, "critical",
+                         "sh -c with a tainted arg must be critical")
+        self.assertEqual(by_line[6].severity, "high",
+                         "tainted program without a shell must be high")
+        self.assertIn("cmd", by_line[5].taint)
+
+        sqli = rs_findings(
+            header +
+            '    let id = std::env::args().nth(1).unwrap();\n'
+            '    let q = format!("SELECT * FROM users WHERE id = {}", id);\n'
+            '    client.query(&q);\n'
+            '    client.execute(&format!("DELETE FROM users WHERE id = {}", id));\n'
+            '    db.query(&id);\n'
+            '    client.query("SELECT * FROM users WHERE id = $1", &[id]);\n'
+            '    client.query("SELECT * FROM users WHERE id = ?", &[id]);\n'
+            '    client.query("SELECT * FROM users");\n'
+            + footer, "SQLI007")
+        self.assertEqual({f.line for f in sqli}, {6, 7, 8},
+                         "SQLI007 must fire on the formatted, format! and "
+                         "tainted-var queries only")
+
+        cry = rs_findings(
+            header +
+            '    let password = "hunter2-hunter2";\n'
+            '    let _h = md5::compute(password.as_bytes());\n'
+            '    let _s = Sha1::digest(password.as_bytes());\n'
+            '    let _c = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();\n'
+            '    let _ok = reqwest::Client::builder().danger_accept_invalid_certs(false).build().unwrap();\n'
+            '    let _sum = md5::compute(b"logo.png");\n'
+            + footer)
+        self.assertEqual([f.line for f in cry if f.rule_id == "CRY001"], [5],
+                         "CRY001 must fire on md5(password) only")
+        self.assertEqual([f.line for f in cry if f.rule_id == "CRY002"], [6],
+                         "CRY002 must fire on Sha1(password) only")
+        self.assertEqual([f.line for f in cry if f.rule_id == "TLS001"], [7],
+                         "TLS001 must fire on danger_accept_invalid_certs(true) only")
+
+        misc = rs_findings(
+            header +
+            '    let path = std::env::args().nth(1).unwrap();\n'
+            '    let _d = std::fs::read(path).unwrap();\n'
+            '    let _t = std::fs::read(format!("data/../{}", path)).unwrap();\n'
+            '    let _o = std::fs::read("config.toml").unwrap();\n'
+            '    let _r = Regex::new("(a+)+$").unwrap();\n'
+            '    let _p = Regex::new(r"\\A\\d{3}-\\d{4}\\z").unwrap();\n'
+            '    let api_key = "sk-live-9f2h7dKQp4vX8wZ1mN6b";\n'
+            '    let _l = TcpListener::bind("0.0.0.0:8080");\n'
+            '    let _m = TcpListener::bind("127.0.0.1:8080");\n'
+            '    let mut perms = std::fs::metadata("out.txt").unwrap().permissions();\n'
+            '    perms.set_mode(0o777);\n'
+            '    perms.set_mode(0o644);\n'
+            + footer)
+        by_rule = {}
+        for f in misc:
+            by_rule.setdefault(f.rule_id, []).append(f.line)
+        self.assertEqual(by_rule.get("PATH001"), [5],
+                         "PATH001 must fire on fs::read(tainted) only")
+        self.assertEqual(by_rule.get("PATH002"), [6],
+                         "PATH002 must fire on the traversal + tainted path only")
+        self.assertEqual(by_rule.get("REDOS001"), [8],
+                         "REDOS001 must fire on Regex::new with nested quantifiers only")
+        self.assertEqual(by_rule.get("SEC001"), [10],
+                         "SEC001 must fire on the hardcoded api_key only")
+        self.assertEqual(by_rule.get("BIND001"), [11],
+                         "BIND001 must fire on the 0.0.0.0 bind only")
+        self.assertEqual(by_rule.get("PERM001"), [14],
+                         "PERM001 must fire on set_mode(0o777) only")
+
+        stdin_taint = rs_findings(
+            header +
+            '    let data = std::io::read_to_string(std::io::stdin()).unwrap();\n'
+            '    let _d = std::fs::read(data).unwrap();\n'
+            + footer, "PATH001")
+        self.assertEqual(len(stdin_taint), 1,
+                         "stdin read_to_string must taint into fs::read")
+
+        # Bot-review fixes on PR #406: token hashing (CRY001/CRY002),
+        # cmd /C and array-form shell args, tainted args to literal
+        # programs, direct-source program names, multiline chains,
+        # and the literal guard (a tainted name inside a string is
+        # inert text, not a variable reference).
+        bot = rs_findings(
+            header +
+            '    let token = std::env::var("TOKEN").unwrap();\n'
+            '    let _h = md5::compute(token.as_bytes());\n'
+            '    let _s = Sha1::digest(token.as_bytes());\n'
+            '    let cmd = std::env::args().nth(1).unwrap();\n'
+            '    Command::new("cmd").arg("/C").arg(cmd).output().unwrap();\n'
+            '    Command::new("sh").args(["-c", cmd]).output().unwrap();\n'
+            '    Command::new("curl").arg(cmd).output().unwrap();\n'
+            '    Command::new(std::env::args().nth(2).unwrap()).output().unwrap();\n'
+            '    Command::new("sh")\n'
+            '        .arg("-c")\n'
+            '        .arg(cmd)\n'
+            '        .output().unwrap();\n'
+            '    Command::new("git").arg("-c").arg(cmd).arg("status").output().unwrap();\n'
+            '    Command::new("sh").arg("-c").arg("echo cmd").output().unwrap();\n'
+            + footer)
+        by_rule = {}
+        for f in bot:
+            by_rule.setdefault(f.rule_id, []).append((f.line, f.severity))
+        self.assertEqual(by_rule.get("CRY001"), [(5, "high")],
+                         "CRY001 must fire on an MD5 token hash")
+        self.assertEqual(by_rule.get("CRY002"), [(6, "high")],
+                         "CRY002 must fire on a SHA-1 token hash")
+        self.assertEqual(sorted(by_rule.get("CMD007", [])),
+                         [(8, "critical"), (9, "critical"), (10, "high"),
+                          (11, "high"), (12, "critical"), (16, "high")],
+                         "CMD007 must fire on cmd /C, array -c, tainted "
+                         "args, direct-source programs and multiline "
+                         "chains — but git -c is high, not critical, and "
+                         "a literal 'echo cmd' stays silent")
+
+        # Bot-review fixes on PR #406 (SQLI007): turbofish query_as,
+        # as_str views, owned-string concat, multiline format!, direct
+        # sources; constant format! and reassigned vars stay silent.
+        sqli2 = rs_findings(
+            header +
+            '    let id = std::env::args().nth(1).unwrap();\n'
+            '    let name = std::env::args().nth(2).unwrap();\n'
+            '    let q = format!("SELECT * FROM users WHERE name = \'{}\'", name);\n'
+            '    sqlx::query_as::<_, User>(&q).fetch_all(&pool).await;\n'
+            '    sqlx::query(q.as_str());\n'
+            '    let q2 = "SELECT * FROM users WHERE name = \'".to_string() + &name + "\'";\n'
+            '    client.query(&q2);\n'
+            '    let q3 =\n'
+            '        format!("SELECT * FROM users WHERE name = \'{}\'", name);\n'
+            '    client.query(&q3);\n'
+            '    sqlx::query(&std::env::args().nth(3).unwrap());\n'
+            '    client.query(format!("SELECT * FROM users WHERE id = 1"));\n'
+            '    let mut q4 = format!("SELECT * FROM users WHERE name = \'{}\'", name);\n'
+            '    q4 = "SELECT * FROM users";\n'
+            '    client.query(&q4);\n'
+            '    client.query("SELECT * FROM users WHERE id = $1", &[id]);\n'
+            + footer, "SQLI007")
+        self.assertEqual(sorted(f.line for f in sqli2), [7, 8, 10, 13, 14],
+                         "SQLI007 must fire on turbofish, as_str, concat, "
+                         "multiline format! and direct sources — but a "
+                         "constant format!, a reassigned var and a $1 "
+                         "parameterized query stay silent")
+
+        # Bot-review fixes on PR #406 (taint): extractor params
+        # (actix web::Path, axum destructured Query), stdin buffers,
+        # lifetimes, format! propagation; a source-like string literal
+        # must not taint.
+        taint2 = rs_findings(
+            "use std::fs;\n\n"
+            "async fn download(path: web::Path<String>) {\n"
+            "    let _d = std::fs::read(path.into_inner()).unwrap();\n"
+            "}\n"
+            "async fn search(Query(params): Query<String>) {\n"
+            "    let _d = std::fs::read(params).unwrap();\n"
+            "}\n"
+            "fn read_stdin_path() {\n"
+            "    let mut buf = String::new();\n"
+            "    std::io::stdin().read_line(&mut buf).unwrap();\n"
+            "    let _d = std::fs::read(buf).unwrap();\n"
+            "}\n"
+            "fn with_lifetime(_: &'static str) { let p = std::env::args().nth(1).unwrap(); let _d = std::fs::read(p).unwrap(); }\n"
+            "fn main() {\n"
+            "    let id = std::env::args().nth(1).unwrap();\n"
+            "    let u = format!(\"https://example.com/{}\", id);\n"
+            "    Command::new(\"curl\").arg(u).output().unwrap();\n"
+            "    let x = \"std::env::args()\";\n"
+            "    let _d = std::fs::read(x).unwrap();\n"
+            "}\n")
+        by_rule2 = {}
+        for f in taint2:
+            by_rule2.setdefault(f.rule_id, []).append(f.line)
+        self.assertEqual(sorted(by_rule2.get("PATH001", [])), [4, 7, 12, 14],
+                         "PATH001 must fire on extractor params, the stdin "
+                         "buffer and a lifetime line — but a source-like "
+                         "string literal must not taint")
+        self.assertEqual(by_rule2.get("CMD007"), [18],
+                         "CMD007 must fire on a format!-tainted arg")
+
     def test_deser001_php_review_fixes(self):
         """DESER001 (PHP): review fixes on PR #56 — multiline calls,
         allowed_classes values, copied/reassigned taint, taint confined
@@ -2194,6 +4023,68 @@ class TestFixtures(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_cry006_fast_hash_password(self):
+        """CRY006 (fixes #162): SHA-256/SHA-512 for password hashing
+        fires high in every language, while SHA-256 on non-password
+        data (file checksum, HMAC, static string) stays silent."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+        cases = {
+            ".py": ("import hashlib\n"
+                    "digest = hashlib.sha256(password.encode()).hexdigest()\n"
+                    "return hashlib.sha512(password.encode()).hexdigest() == stored\n",
+                    {("CRY006", 2), ("CRY006", 3)}),
+            ".js": ("const crypto = require('crypto');\n"
+                    "crypto.createHash(\"sha256\").update(password).digest(\"hex\")\n",
+                    {("CRY006", 2)}),
+            ".go": ("package main\n"
+                    "sum := sha256.Sum256([]byte(password))\n",
+                    {("CRY006", 2)}),
+            ".php": ("<?php\n"
+                     "$digest = hash(\"sha256\", $password);\n",
+                     {("CRY006", 2)}),
+            ".rb": ("Digest::SHA256.hexdigest(password)\n"
+                    "Digest::SHA512.hexdigest(password)\n",
+                    {("CRY006", 1), ("CRY006", 2)}),
+        }
+        for suffix, (src, expected) in cases.items():
+            with tempfile.NamedTemporaryFile(
+                    suffix=suffix, mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                findings = loophalt.scan_file(path)
+                got = {(f.rule_id, f.line) for f in findings
+                       if f.rule_id == "CRY006"}
+                self.assertEqual(
+                    got, expected,
+                    f"{suffix}: CRY006 mismatch (got {sorted(got)})")
+                self.assertTrue(
+                    all(f.severity == "high" for f in findings
+                        if f.rule_id == "CRY006"),
+                    f"{suffix}: CRY006 must be high severity")
+            finally:
+                os.unlink(path)
+        clean = {
+            ".py": "import hashlib\nreturn hashlib.sha256(data).hexdigest()\n",
+            ".js": "crypto.createHash('sha256').update(data).digest('hex')\n",
+            ".go": "package main\nsum := sha256.Sum256(data)\n",
+            ".php": "<?php\n$sig = hash_hmac('sha256', $data, $key);\n",
+            ".rb": "Digest::SHA256.hexdigest(\"static-pepper\")\n",
+        }
+        for suffix, src in clean.items():
+            with tempfile.NamedTemporaryFile(
+                    suffix=suffix, mode="w", delete=False) as tmp:
+                tmp.write(src)
+                path = tmp.name
+            try:
+                findings = loophalt.scan_file(path)
+                self.assertNotIn(
+                    "CRY006", [f.rule_id for f in findings],
+                    f"{suffix}: CRY006 fired on non-password data")
+            finally:
+                os.unlink(path)
+
     def test_ruby_review_fixes(self):
         """Ruby review fixes (PR #187): Sourcery/CodeRabbit findings —
         command-style and multiline sinks, $stdin.gets, sigiled vars,
@@ -2258,6 +4149,64 @@ class TestFixtures(unittest.TestCase):
                 ["DESER003"])
         finally:
             os.unlink(path)
+
+    def test_ruby_deser003_oj_load(self):
+        """DESER003 (issue #310): Oj.load / Oj.object_load in :auto /
+        :object mode flag on dynamic or tainted input; :strict /
+        :compat modes, Oj.strict_load and a literal JSON string stay
+        silent."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+        src = (
+            "data = params[:data]\n"                            # 1
+            "json_body = File.read('data.json')\n"              # 2
+            "obj = Oj.load(data)\n"                             # 3 DESER003 high
+            "obj2 = Oj.load(json_body, mode: :object)\n"        # 4 DESER003 medium
+            "obj3 = Oj.load(json_body, mode: :auto)\n"          # 5 DESER003 medium
+            "obj4 = Oj.load(data, mode: :strict)\n"             # 6 silent
+            "obj5 = Oj.load(data, mode: :compat)\n"             # 7 silent
+            "obj6 = Oj.load('{\"a\":1}')\n"                   # 8 silent (literal)
+            "obj7 = Oj.strict_load(data)\n"                     # 9 silent
+            "obj8 = Oj.object_load(data)\n"                     # 10 DESER003 high
+            "obj9 = Oj.load(data, mode: :object)\n"             # 11 DESER003 high
+        )
+        with tempfile.NamedTemporaryFile(
+                suffix=".rb", mode="w", delete=False) as tmp:
+            tmp.write(src)
+            path = tmp.name
+        try:
+            findings = loophalt.scan_file(path)
+            by_key = {(f.rule_id, f.line): f for f in findings}
+            self.assertEqual(by_key[("DESER003", 3)].severity, "high")
+            self.assertIn("data", by_key[("DESER003", 3)].taint)
+            self.assertIn("params", by_key[("DESER003", 3)].taint)
+            self.assertEqual(by_key[("DESER003", 4)].severity, "medium")
+            self.assertEqual(by_key[("DESER003", 5)].severity, "medium")
+            self.assertEqual(by_key[("DESER003", 10)].severity, "high")
+            self.assertEqual(by_key[("DESER003", 11)].severity, "high")
+            for ln in (6, 7, 8, 9):
+                self.assertNotIn(ln, {f.line for f in findings},
+                                 f"line {ln}: safe Oj counterpart flagged")
+        finally:
+            os.unlink(path)
+
+    def test_ruby_deser003_each_vulnerable_call(self):
+        _code, findings = scan(os.path.join(FIX, "ruby_vuln.rb"))
+        deser_lines = {f["line"] for f in findings
+                       if f["rule_id"] == "DESER003"}
+        with open(os.path.join(FIX, "ruby_vuln.rb"), encoding="utf-8") as fh:
+            lines = fh.readlines()
+        expected_lines = {
+            i for i, line in enumerate(lines, 1)
+            if "# DESER003" in line
+        }
+        self.assertTrue(expected_lines.issubset(deser_lines),
+                        f"DESER003 missing from fixture lines {sorted(expected_lines - deser_lines)}")
+        self.assertGreaterEqual(len(deser_lines), 6,
+                                "Ruby DESER003 checks should catch each risky form")
+        self.assertEqual({f["severity"] for f in findings
+                          if f["rule_id"] == "DESER003"},
+                         {"high", "medium"})
 
     def test_mass001_rails_mass_assignment(self):
         """MASS001 (issue #214): model construction/update with raw
@@ -2368,6 +4317,197 @@ class TestFixtures(unittest.TestCase):
             self.assertEqual(
                 [f.rule_id for f in findings if f.line == 4],
                 ["DISP001"])
+        finally:
+            os.unlink(path)
+
+    def test_ruby_pctq_strings(self):
+        """Ruby %Q{} interpolated strings (issue #202): %Q with any
+        delimiter is tracked as a formatted variable exactly like the
+        double-quoted form, %q stays silent, a %Q literal without
+        interpolation stays silent, and a %Q assignment reassigned to
+        a constant stays silent."""
+        sys.path.insert(0, ROOT)
+        import loophole
+        src = (
+            "q = %Q{SELECT * FROM users WHERE id = #{current_user.id}}\n"  # 1
+            "User.where(q)\n"                                               # 2 SQLI005
+            "q2 = %Q(SELECT * FROM users WHERE id = #{current_user.id})\n" # 3
+            "User.where(q2)\n"                                              # 4 SQLI005
+            "q3 = %Q[SELECT * FROM users WHERE id = #{current_user.id}]\n" # 5
+            "User.where(q3)\n"                                              # 6 SQLI005
+            "s = %q{SELECT * FROM users WHERE id = #{current_user.id}}\n"  # 7
+            "User.where(s)\n"                                               # 8 silent (%q)
+            "c = %Q{SELECT * FROM users WHERE id = 1}\n"                   # 9
+            "User.where(c)\n"                                               # 10 silent (no interp)
+            "r = %Q{SELECT * FROM users WHERE id = #{current_user.id}}\n"  # 11
+            "r = \"active = 1\"\n"                                          # 12 reassigned clean
+            "User.where(r)\n"                                               # 13 silent
+        )
+        with tempfile.NamedTemporaryFile(
+                suffix=".rb", mode="w", delete=False) as tmp:
+            tmp.write(src)
+            path = tmp.name
+        try:
+            findings = loophole.scan_file(path)
+            by_key = {(f.rule_id, f.line): f for f in findings}
+            for ln in (2, 4, 6):
+                self.assertIn(("SQLI005", ln), by_key,
+                              f"SQLI005 line {ln} missing")
+                self.assertEqual(by_key[("SQLI005", ln)].severity, "high")
+            for ln in (8, 10, 13):
+                self.assertNotIn(ln, {f.line for f in findings},
+                                 f"line {ln}: safe counterpart flagged")
+            # the file-wide formatted set tracks %Q and drops %q / plain %Q
+            self.assertEqual(
+                loophole.find_formatted_vars(src.splitlines(), "rb"),
+                {"q", "q2", "q3", "r"})
+        finally:
+            os.unlink(path)
+
+    def test_ruby_pctq_bot_review(self):
+        """Bot review on PR #250 (issue #202 follow-ups): a `;` inside
+        a %Q literal (or a `;` delimiter) must not split the
+        assignment, a %Q literal spanning lines is tracked, an even
+        run of backslashes before `#{` is live interpolation, `||=`
+        leaves formatted state alone, hash-literal values are bound
+        parameters (even when tainted), `=>` and `==` are not
+        assignments, and only statements before the sink call on its
+        own line count."""
+        sys.path.insert(0, ROOT)
+        import loophole
+        src = (
+            "q = %Q{SELECT * FROM users; WHERE id = #{current_user.id}}\n"  # 1
+            "User.where(q)\n"                                                # 2 SQLI005
+            "q2 = %Q;SELECT * FROM users WHERE id = #{current_user.id};\n"  # 3
+            "User.where(q2)\n"                                               # 4 SQLI005
+            "q3 = %Q{\n"                                                     # 5
+            "  SELECT * FROM users\n"                                        # 6
+            "  WHERE id = #{current_user.id}\n"                              # 7
+            "}\n"                                                             # 8
+            "User.where(q3)\n"                                               # 9 SQLI005
+            "s = \"safe\"\n"                                                 # 10
+            "s ||= %Q{SELECT #{current_user.id}}\n"                         # 11
+            "User.where(s)\n"                                                # 12 silent (||=)
+            "t = %Q{SELECT #{current_user.id}}\n"                           # 13
+            "t ||= \"safe\"\n"                                               # 14
+            "User.where(t)\n"                                                # 15 SQLI005
+            "conds = {name: %Q{#{current_user.id}}}\n"                      # 16
+            "User.where(conds)\n"                                            # 17 silent (hash)
+            "conds2 = {name: %Q{#{params[:id]}}}\n"                         # 18
+            "User.where(conds2)\n"                                           # 19 silent (hash)
+            "q4 = \"SELECT * FROM users\"\n"                                # 20
+            "foo(q4 => %Q{#{current_user.id}})\n"                           # 21
+            "User.where(q4)\n"                                               # 22 silent (=>)
+            "r = \"active = 1\"\n"                                           # 23
+            "if r == %Q{active = #{current_user.id}}\n"                     # 24
+            "end\n"                                                          # 25
+            "User.where(r)\n"                                                # 26 silent (==)
+            "e = %Q{a \\#{current_user.id}}\n"                              # 27
+            "User.where(e)\n"                                                # 28 silent (escaped)
+            "f = %Q{a \\\\#{current_user.id}}\n"                            # 29
+            "User.where(f)\n"                                                # 30 SQLI005
+            "g = \"safe\"\n"                                                 # 31
+            "User.where(g); g = %Q{#{current_user.id}}\n"                   # 32 silent
+            "h = %Q{#{current_user.id}}\n"                                  # 33
+            "User.where(h); h = \"safe\"\n"                                  # 34 SQLI005
+            "k = %Q{#{current_user.id}}; User.where(k)\n"                   # 35 SQLI005
+        )
+        with tempfile.NamedTemporaryFile(
+                suffix=".rb", mode="w", delete=False) as tmp:
+            tmp.write(src)
+            path = tmp.name
+        try:
+            findings = loophole.scan_file(path)
+            by_key = {(f.rule_id, f.line): f for f in findings}
+            for ln in (2, 4, 9, 15, 30, 34, 35):
+                self.assertIn(("SQLI005", ln), by_key,
+                              f"SQLI005 line {ln} missing")
+                self.assertEqual(by_key[("SQLI005", ln)].severity, "high")
+            for ln in (12, 17, 19, 22, 26, 28, 32):
+                self.assertNotIn(ln, {f.line for f in findings},
+                                 f"line {ln}: safe counterpart flagged")
+            # the file-wide formatted set tracks the multi-line and
+            # `;`-delimited %Q forms (and the same-line assignment on
+            # line 32, which as-of state at the sink excludes)
+            self.assertEqual(
+                loophole.find_formatted_vars(src.splitlines(), "rb"),
+                {"q", "q2", "q3", "t", "f", "g", "h", "k"})
+        finally:
+            os.unlink(path)
+
+    def test_ruby_pctq_bot_review2(self):
+        """CodeRabbit round-2 review on PR #250 (issue #202): two
+        identical where() calls on one line are deduped by call
+        position, not argument text; assignment text inside a string
+        literal never clears state; @/@$ sigils are distinct variables
+        (and the taint replay's destructuring skip must not swallow
+        the Ruby sigil pattern); `{...}[:key]` returns the value, not
+        the hash; a hash assignment nested in an if does not exempt a
+        tainted variable, while a top-level one does; and `||=`/`&&=`
+        follow Ruby truthiness (nil/false lets `||=` assign, a truthy
+        value lets `&&=` assign)."""
+        sys.path.insert(0, ROOT)
+        import loophole
+        src = (
+            "q = \"safe\"; User.where(q); q = %Q{SELECT #{current_user.id}}; User.where(q)\n"  # 1 SQLI005 (2nd call)
+            "q2 = %Q{SELECT #{current_user.id}}\n"                     # 2
+            "puts 'q2 = \"safe\"'\n"                                   # 3
+            "User.where(q2)\n"                                         # 4 SQLI005
+            "q3 = params[:sql]\n"                                     # 5
+            "@q3 = {name: 1}\n"                                       # 6
+            "User.where(q3)\n"                                         # 7 SQLI005
+            "@q4 = %Q{SELECT #{current_user.id}}\n"                   # 8
+            "User.where(@q4)\n"                                        # 9 SQLI005
+            "@q5 = {name: %Q{#{current_user.id}}}\n"                  # 10
+            "User.where(@q5)\n"                                        # 11 silent (hash)
+            "q6 = {sql: params[:sql]}[:sql]\n"                        # 12
+            "User.where(q6)\n"                                         # 13 SQLI005
+            "q7 = params[:sql]\n"                                     # 14
+            "if use_bound_conditions\n"                               # 15
+            "  q7 = {name: \"safe\"}\n"                                   # 16
+            "end\n"                                                    # 17
+            "User.where(q7)\n"                                         # 18 SQLI005
+            "q8 = params[:sql]\n"                                     # 19
+            "q8 = {name: \"safe\"}\n"                                     # 20
+            "User.where(q8)\n"                                         # 21 silent (hash)
+            "q9 = nil\n"                                              # 22
+            "q9 ||= %Q{SELECT #{current_user.id}}\n"                  # 23
+            "User.where(q9)\n"                                         # 24 SQLI005
+            "q10 = false\n"                                           # 25
+            "q10 ||= %Q{SELECT #{current_user.id}}\n"                 # 26
+            "User.where(q10)\n"                                        # 27 SQLI005
+            "q11 = \"safe\"\n"                                            # 28
+            "q11 &&= %Q{SELECT #{current_user.id}}\n"                 # 29
+            "User.where(q11)\n"                                        # 30 SQLI005
+            "q12 = nil\n"                                             # 31
+            "q12 &&= %Q{SELECT #{current_user.id}}\n"                 # 32
+            "User.where(q12)\n"                                        # 33 silent (&&= blocked)
+            "q13 = %Q{SELECT #{current_user.id}}\n"                   # 34
+            "q13 &&= \"safe\"\n"                                          # 35
+            "User.where(q13)\n"                                        # 36 silent (reassigned)
+        )
+        with tempfile.NamedTemporaryFile(
+                suffix=".rb", mode="w", delete=False) as tmp:
+            tmp.write(src)
+            path = tmp.name
+        try:
+            findings = loophole.scan_file(path)
+            by_key = {(f.rule_id, f.line): f for f in findings}
+            for ln in (1, 4, 7, 9, 13, 18, 24, 27, 30):
+                self.assertIn(("SQLI005", ln), by_key,
+                              f"SQLI005 line {ln} missing")
+                self.assertEqual(by_key[("SQLI005", ln)].severity, "high")
+            # line 1 holds two where(q) calls: only the second flags
+            self.assertEqual(
+                len([f for f in findings if f.line == 1]), 1)
+            for ln in (11, 21, 33, 36):
+                self.assertNotIn(ln, {f.line for f in findings},
+                                 f"line {ln}: safe counterpart flagged")
+            # file-wide set keeps sigils and plain `=` interpolations
+            # only (`||=`/`&&=` and hash assignments are not in it)
+            self.assertEqual(
+                loophole.find_formatted_vars(src.splitlines(), "rb"),
+                {"q", "q2", "@q4", "q13"})
         finally:
             os.unlink(path)
 
@@ -2770,6 +4910,42 @@ class TestFixtures(unittest.TestCase):
             self.assertEqual(code, 0,
                              "only-medium findings should exit 0")
 
+    def test_config_disable_warns_for_unknown_rules(self):
+        """A typo in disable warns without hiding other findings; built-in
+        and custom ids are accepted, including lower-case spelling."""
+        custom = {
+            "id": "ACME001", "severity": "high", "languages": ["py"],
+            "pattern": r"acme_exec\s*\(", "title": "Banned helper",
+            "why": "Runs code.", "fix": "Use acme.run()."}
+        cases = [
+            (["NOPE999"], {"SEC001", "ACME001"}, ["NOPE999"]),
+            (["NOPE\n999"], {"SEC001", "ACME001"}, [r"NOPE\n999"]),
+            (["NOPE\r999"], {"SEC001", "ACME001"}, [r"NOPE\r999"]),
+            (["NOPE\x1b[2J999"], {"SEC001", "ACME001"}, [r"NOPE\x1b[2J999"]),
+            (["NOPE\u2028999"], {"SEC001", "ACME001"}, [r"NOPE\u2028999"]),
+            (["sec001"], {"ACME001"}, []),
+            (["acme001"], {"SEC001"}, []),
+            (["NOPE999", "SEC001", "ACME001"], set(), ["NOPE999"]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            app = os.path.join(d, "app.py")
+            cfg = os.path.join(d, ".loophalt.json")
+            with open(app, "w") as fh:
+                fh.write('API_KEY = "sk-live-abcdef1234567890"\n'
+                         'acme_exec("hello")\n')
+            for disabled, expected, warnings in cases:
+                with self.subTest(disable=disabled):
+                    with open(cfg, "w") as fh:
+                        json.dump({"disable": disabled,
+                                   "custom_rules": [custom]}, fh)
+                    proc, report = run_scan_full(app)
+                    self.assertIsNotNone(report)
+                    self.assertEqual(rule_ids(report["findings"]), expected)
+                    self.assertEqual(proc.returncode, 1 if expected else 0)
+                    self.assertEqual(proc.stderr.splitlines(), [
+                        f"loophalt: warning: config {cfg}: ignoring "
+                        f"unknown rule {rid} in disable" for rid in warnings])
+
     def test_custom_rules(self):
         """Issue #25: a `custom_rules` entry in .loophalt.json fires on
         its pattern, flows through JSON, SARIF and --rules, honors
@@ -2960,6 +5136,7 @@ class TestFixtures(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1)
                 with open(out) as fh:
                     data = json.load(fh)
+                self.assertEqual(data["summary"]["files_scanned"], 1)
                 self.assertEqual(data["summary"]["ignored"], 3,
                                  "JSON summary should count the 3 "
                                  "ignored files")
@@ -2967,7 +5144,10 @@ class TestFixtures(unittest.TestCase):
                 os.unlink(out)
 
             # --exclude combines with the ignore file
-            code, findings = scan(d, "--exclude", "app.py")
+            proc, data = run_scan_full(d, "--exclude", "app.py")
+            findings = data["findings"]
+            self.assertEqual(data["summary"]["files_scanned"], 0)
+            self.assertIn("scanned 0", proc.stderr)
             self.assertEqual(findings, [],
                              "--exclude did not combine with "
                              ".loophaltignore")
@@ -3653,6 +5833,17 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(scan_block["scanner"]["id"], "loophalt")
         self.assertEqual(scan_block["scanner"]["name"], "Loophalt")
         self.assertTrue(scan_block["scanner"]["version"])
+        # schema 15.x requires scan.analyzer with id/name/version/
+        # vendor, and pins start_time/end_time to
+        # yyyy-mm-ddThh:mm:ss with no "Z" or offset suffix
+        analyzer = scan_block["analyzer"]
+        self.assertEqual(analyzer["id"], "loophalt")
+        self.assertEqual(analyzer["name"], "Loophalt")
+        self.assertTrue(analyzer["version"])
+        self.assertTrue(analyzer["vendor"]["name"])
+        ts_pattern = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$"
+        self.assertRegex(scan_block["start_time"], ts_pattern)
+        self.assertRegex(scan_block["end_time"], ts_pattern)
         _, findings = scan(target)
         vulns = report["vulnerabilities"]
         self.assertEqual(len(vulns), len(findings),
@@ -3705,6 +5896,65 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(clean_report["scan"]["type"], "sast")
         self.assertEqual(clean_report["scan"]["status"], "success")
 
+    def test_gitlab_duplicate_findings_get_unique_ids(self):
+        """The same construct flagged on two lines shares a baseline
+        key (rule, path, snippet); the report must still give each
+        vulnerability a unique id, with the first keeping the plain
+        baseline hash and the ids stable across scans."""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "dup.py")
+            with open(target, "w") as fh:
+                fh.write("def a(x):\n    eval(x)\n"
+                         "def b(x):\n    eval(x)\n")
+            code, report = scan_gitlab(target)
+            self.assertEqual(code, 1)
+            vulns = report["vulnerabilities"]
+            self.assertEqual(len(vulns), 2)
+            ids = [v["id"] for v in vulns]
+            self.assertEqual(len(set(ids)), 2,
+                             "duplicate findings share a GitLab id")
+            self.assertEqual(
+                sorted(v["location"]["start_line"] for v in vulns),
+                [2, 4])
+            # per-line mapping: the first occurrence (line 2) keeps
+            # the plain baseline hash, the duplicate (line 4) hashes
+            # the key plus its occurrence rank
+            key = "|".join(("EVAL001", target, "eval(x)"))
+            by_line = {v["location"]["start_line"]: v["id"]
+                       for v in vulns}
+            self.assertEqual(
+                by_line[2],
+                hashlib.sha256(key.encode("utf-8")).hexdigest())
+            self.assertEqual(
+                by_line[4],
+                hashlib.sha256(f"{key}|2".encode("utf-8")).hexdigest())
+            # the same line-to-id mapping on a second scan
+            _, report2 = scan_gitlab(target)
+            self.assertEqual(
+                {v["location"]["start_line"]: v["id"]
+                 for v in report2["vulnerabilities"]},
+                by_line)
+
+    def test_gitlab_writer_accepts_one_shot_iterable(self):
+        """write_gitlab materializes findings once: a generator
+        input must not silently produce an empty report."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "dup.py")
+            findings = [
+                loophalt.Finding(
+                    "EVAL001", "high", "eval of user input", target,
+                    line, "eval(x)", "why", "fix")  # loophalt: skip=EVAL001
+                for line in (2, 4)]
+            out = os.path.join(d, "report.json")
+            loophalt.write_gitlab((f for f in findings), out)
+            with open(out) as fh:
+                report = json.load(fh)
+            vulns = report["vulnerabilities"]
+            self.assertEqual(len(vulns), 2)
+            self.assertEqual(len({v["id"] for v in vulns}), 2)
+
 
 class TestNosqlPhp(unittest.TestCase):
     """NOSQL001 on PHP: MongoDB library calls only, scalar casts silent."""
@@ -3741,6 +5991,269 @@ class TestNosqlPhp(unittest.TestCase):
             "<?php\n"
             "$repo = $em->getRepository(User::class);\n"
             "$repo->find($_GET['id']);\n")
+        self.assertNotIn("NOSQL001", got)
+
+
+class TestNosqlGo(unittest.TestCase):
+    """NOSQL001 on Go (issue #157): mongo-driver queries only, filter
+    variables resolved to their last assignment."""
+
+    def _nosql_ids(self, source):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.go")
+            with open(path, "w") as fh:
+                fh.write(source)
+            _, findings = scan(path)
+        return rule_ids(findings)
+
+    _IMPORTS = ("package main\n"
+                "import (\n"
+                "\t\"context\"\n"
+                "\t\"net/http\"\n"
+                "\t\"go.mongodb.org/mongo-driver/bson\"\n"
+                "\t\"go.mongodb.org/mongo-driver/mongo\"\n"
+                ")\n"
+                "var users *mongo.Collection\n")
+
+    def test_filter_variable_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func login(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusername := r.FormValue(\"username\")\n"
+            "\tpassword := r.FormValue(\"password\")\n"
+            "\tfilter := bson.M{\"username\": username, "
+            "\"password\": password}\n"
+            "\tusers.FindOne(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got,
+                      f"expected NOSQL001 (got {sorted(got)})")
+
+    def test_inline_tainted_filter_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func searchUsers(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tusers.Find(context.Background(), bson.M{\"name\": q})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_literal_filter_not_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func control(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusers.FindOne(context.Background(), "
+            "bson.M{\"_id\": \"507f1f77bcf86cd799439011\"})\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_rebuilt_filter_not_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func rebuilt(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusername := r.FormValue(\"username\")\n"
+            "\tfilter := bson.M{\"username\": username}\n"
+            "\tfilter = bson.M{\"username\": \"fixed\"}\n"
+            "\tusers.FindOne(context.Background(), filter)\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_non_mongo_find_not_flagged(self):
+        got = self._nosql_ids(
+            "package main\n"
+            "import \"net/http\"\n"
+            "type Repo struct{}\n"
+            "func (r *Repo) Find(x interface{}) {}\n"
+            "var repo *Repo\n"
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\trepo.Find(q)\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_req_receiver_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, req *http.Request) {\n"
+            "\tq := req.FormValue(\"q\")\n"
+            "\tusers.Find(context.Background(), bson.M{\"name\": q})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_request_receiver_url_query_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, request *http.Request) {\n"
+            "\tq := request.URL.Query().Get(\"q\")\n"
+            "\tusers.Find(context.Background(), bson.M{\"name\": q})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_url_query_get_inline_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusers.Find(context.Background(), "
+            "bson.M{\"name\": r.URL.Query().Get(\"q\")})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_multiline_filter_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tfilter := bson.M{\n"
+            "\t\t\"name\": q,\n"
+            "\t}\n"
+            "\tusers.Find(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_multiline_call_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tusers.Find(\n"
+            "\t\tcontext.Background(),\n"
+            "\t\tbson.M{\"name\": q},\n"
+            "\t)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_map_index_write_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tfilter := bson.M{}\n"
+            "\tfilter[\"name\"] = q\n"
+            "\tusers.Find(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_alias_chain_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tf1 := bson.M{\"name\": q}\n"
+            "\tf2 := f1\n"
+            "\tusers.Find(context.Background(), f2)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_conditional_taint_retained(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request, "
+            "cond bool) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tfilter := bson.M{\"name\": q}\n"
+            "\tif cond {\n"
+            "\t\tfilter = bson.M{\"name\": \"fixed\"}\n"
+            "\t}\n"
+            "\tusers.Find(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_filter_built_before_reassignment_flagged(self):
+        # Taint is read as of the filter's assignment line: a variable
+        # reassigned to clean data after the filter was built does not
+        # clean the filter.
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusername := r.FormValue(\"username\")\n"
+            "\tfilter := bson.M{\"username\": username}\n"
+            "\tusername = \"fixed\"\n"
+            "\tusers.FindOne(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_scalar_cast_inline_not_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tusers.FindOne(context.Background(), "
+            "bson.M{\"n\": strconv.Atoi(r.FormValue(\"n\"))})\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_scalar_cast_var_not_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tn := strconv.Atoi(r.FormValue(\"n\"))\n"
+            "\tusers.FindOne(context.Background(), bson.M{\"n\": n})\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_find_one_and_update_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tfilter := bson.M{\"name\": q}\n"
+            "\tusers.FindOneAndUpdate(context.Background(), filter, "
+            "bson.M{\"$set\": bson.M{\"x\": 1}})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_find_one_and_delete_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tusers.FindOneAndDelete(context.Background(), "
+            "bson.M{\"name\": q})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_find_one_and_replace_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tusers.FindOneAndReplace(context.Background(), "
+            "bson.M{\"name\": q}, bson.M{\"name\": \"x\"})\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_where_in_variable_flagged(self):
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tfilter := bson.M{\"$where\": \"this.x > 1\"}\n"
+            "\tusers.FindOne(context.Background(), filter)\n"
+            "}\n")
+        self.assertIn("NOSQL001", got)
+
+    def test_tainted_update_doc_not_flagged(self):
+        # Only the filter argument is checked: a tainted update
+        # document with a literal filter stays silent.
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func f(w http.ResponseWriter, r *http.Request) {\n"
+            "\tq := r.FormValue(\"q\")\n"
+            "\tusers.UpdateOne(context.Background(), "
+            "bson.M{\"_id\": \"fixed\"}, "
+            "bson.M{\"$set\": bson.M{\"name\": q}})\n"
+            "}\n")
+        self.assertNotIn("NOSQL001", got)
+
+    def test_cross_function_param_not_flagged(self):
+        # A same-named filter tainted in another function must not
+        # flag a clean filter parameter here.
+        got = self._nosql_ids(
+            self._IMPORTS +
+            "func a(w http.ResponseWriter, r *http.Request) {\n"
+            "\tfilter := bson.M{\"u\": r.FormValue(\"u\")}\n"
+            "\t_ = filter\n"
+            "}\n"
+            "func b(filter bson.M) {\n"
+            "\tusers.FindOne(context.Background(), filter)\n"
+            "}\n")
         self.assertNotIn("NOSQL001", got)
 
 
@@ -3994,7 +6507,7 @@ class TestPrecommit(unittest.TestCase):
         self.assertEqual(hook["language"], "python")
         self.assertEqual(hook["entry"], "loophalt scan")
         for tag in ("javascript", "jsx", "ts", "tsx", "python", "go",
-                    "php"):
+                    "php", "rust"):
             self.assertIn(tag, hook["types_or"],
                           f"types_or is missing {tag}")
 
@@ -4081,6 +6594,7 @@ class TestCache(unittest.TestCase):
             code1, data1 = scan_json(d, "--cache", cache)
             self.assertEqual(data1["summary"]["cached"], 0,
                              "cold cache should serve nothing")
+            self.assertEqual(data1["summary"]["files_scanned"], 2)
             self.assertTrue(os.path.isfile(cache),
                             "first --cache run should write the cache")
             sys.path.insert(0, ROOT)
@@ -4089,7 +6603,10 @@ class TestCache(unittest.TestCase):
                 stored = json.load(fh)
             self.assertEqual(stored["version"], loophalt.VERSION,
                              "cache must record the ruleset version")
-            code2, data2 = scan_json(d, "--cache", cache)
+            proc, data2 = run_scan_full(d, "--cache", cache)
+            code2 = proc.returncode
+            self.assertEqual(data2["summary"]["files_scanned"], 2)
+            self.assertIn("2 file(s) served from cache", proc.stdout)
             self.assertEqual(data2["summary"]["cached"], 2,
                              "warm cache should serve both files")
             self.assertEqual(data1["findings"], data2["findings"],
@@ -4227,12 +6744,26 @@ class TestCache(unittest.TestCase):
         to 4 when EVAL003 was remapped from CWE-95 to CWE-473, so a
         cache written as version 3 must be rescanned — a stale EVAL003
         entry must not keep reporting CWE-95. It was later bumped to 5
-        when findings gained taint_trace, to 6 for Ruby TLS/JWT002, and
-        to 7 for PHP EXC001; the version-3 rejection behaviour is unchanged."""
+        when findings gained taint_trace, to 6 for Ruby TLS/JWT002,
+        to 7 for PHP EXC001, to 8 when HDR001/CSRF001 stopped
+        firing on non-entrypoint files (issue #265), and to 9 when
+        ERR001 was ported to Ruby (issue #284), and to 10 when C#
+        support landed (issue #42), and to 11 when DOS001 was added
+        (issue #368), and to 12 when Rust support landed (issue #43),
+        and to 13 when CMD002 learned shlex.quote() (issue #385),
+        and to 14 when ZIP001 was ported to Go (issue #158) and
+        CMD002 started reporting every sink on a line (issue #386),
+        and to 15 for the #386 review fixes (CMD001 reports every
+        JS sink on a line too, nested sinks are reported, sink-shaped
+        text in strings/comments stays silent, distinct same-line
+        sinks keep separate findings), and to 16 when %Q interpolated
+        strings started counting as formatted strings (issue #202);
+        the version-3
+        rejection behaviour is unchanged."""
         sys.path.insert(0, ROOT)
         import loophalt
-        self.assertEqual(loophalt.CACHE_VERSION, 7,
-                         "CACHE_VERSION must be 7 after PHP EXC001 support")
+        self.assertEqual(loophalt.CACHE_VERSION, 16,
+                         "CACHE_VERSION must be 16 after the %Q fix")
         # The original guard pinned VERSION to the release current when
         # PR #112 landed; releases since then (1.3.0) legitimately move
         # VERSION, so assert its shape instead of a frozen value.
@@ -4244,13 +6775,13 @@ class TestCache(unittest.TestCase):
             scan_json(d, "--cache", cache)
             with open(cache) as fh:
                 stored = json.load(fh)
-            stored["cache_version"] = 3
+            stored["cache_version"] = 4
             with open(cache, "w") as fh:
                 json.dump(stored, fh)
             _, data = scan_json(d, "--cache", cache)
             self.assertEqual(
                 data["summary"]["cached"], 0,
-                "cache_version 3 entries must be rescanned, not served")
+                "cache_version 4 entries must be rescanned, not served")
 
     def test_cache_with_baseline(self):
         """Baseline filtering applies after cache retrieval, so a warm
@@ -4673,6 +7204,49 @@ class TestMultipleScanPaths(unittest.TestCase):
                              "both spellings of the symlinked file "
                              "must be reported")
 
+    def test_hidden_and_symlinked_directories_scanned(self):
+        """Hidden and symlinked directories are walked, symlink
+        loops terminate, and excluded directories stay excluded
+        even when reached through a symlink."""
+        with tempfile.TemporaryDirectory() as base:
+            project = os.path.join(base, "project")
+            outside = os.path.join(base, "outside")
+            os.makedirs(os.path.join(project, "real"))
+            os.makedirs(os.path.join(project, ".hidden"))
+            os.makedirs(os.path.join(project, ".git"))
+            os.makedirs(os.path.join(project, "node_modules"))
+            os.makedirs(outside)
+            for path in (
+                    os.path.join(project, "real", "vuln.py"),
+                    os.path.join(project, ".hidden", "vuln.py"),
+                    os.path.join(project, ".git", "vuln.py"),
+                    os.path.join(project, "node_modules", "vuln.py"),
+                    os.path.join(outside, "vuln.py")):
+                with open(path, "w") as fh:
+                    fh.write(self.VULN_A)
+            try:
+                os.symlink(outside, os.path.join(project, "linkdir"))
+                os.symlink(os.path.join(project, "real"),
+                           os.path.join(project, "alias"))
+                os.symlink(os.path.join(project, "node_modules"),
+                           os.path.join(project, "deps"))
+                os.symlink(project, os.path.join(project, "loop"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported here")
+            code, data = scan_json(project)
+            self.assertEqual(code, 1)
+            paths = [f["path"].replace(os.sep, "/")
+                     for f in data["findings"]
+                     if f["rule_id"] == "SEC001"]
+            for suffix in ("real/vuln.py", ".hidden/vuln.py",
+                           "linkdir/vuln.py", "alias/vuln.py"):
+                self.assertTrue(any(p.endswith(suffix) for p in paths),
+                                f"missing finding for {suffix}: {paths}")
+            for suffix in (".git/vuln.py", "node_modules/vuln.py",
+                           "deps/vuln.py"):
+                self.assertFalse(any(p.endswith(suffix) for p in paths),
+                                 f"excluded finding for {suffix}: {paths}")
+
     def test_cache_invalidates_when_root_ownership_changes(self):
         """Moving a file between roots must not restore findings from
         the old owner: two root plans with the same config sequence
@@ -4893,6 +7467,68 @@ class TestScanTargetValidation(unittest.TestCase):
         finally:
             shutil.rmtree(base)
 
+    def test_history_scan_accepts_a_file_inside_the_repo(self):
+        """A file target audits the whole repository's committed history,
+        just as a directory target does, not the uncommitted file."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as base:
+            def git(*args):
+                subprocess.run(["git", "-C", base] + list(args),
+                               capture_output=True, text=True, check=True)
+            git("init", "-q", ".")
+            git("config", "user.email", "t@t.t")
+            git("config", "user.name", "t")
+            os.mkdir(os.path.join(base, "nested"))
+            app = os.path.join(base, "nested", "app.py")
+            secret = os.path.join(base, "secret.py")
+            with open(app, "w") as fh:
+                fh.write("x = 1\n")
+            with open(secret, "w") as fh:
+                fh.write('password = "oldsecret123"\n')  # loophalt:ignore SEC002
+            git("add", "nested/app.py", "secret.py")
+            git("commit", "-qm", "add files")
+            with open(secret, "w") as fh:
+                fh.write("x = 1\n")
+            git("add", "secret.py")
+            git("commit", "-qm", "remove secret")
+            # This new secret belongs only to the working tree and must
+            # not be included in any history scan.
+            with open(app, "w") as fh:
+                fh.write('password = "uncommittedsecret123"\n')  # loophalt:ignore SEC002
+            proc, expected = run_scan_full(base, "--history")
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(expected["findings"]), 1)
+            finding = expected["findings"][0]
+            self.assertEqual(finding["rule_id"], "SEC002")
+            self.assertTrue(finding["path"].startswith("secret.py@"))
+            for target in (app, os.path.relpath(app, ROOT),
+                           os.path.dirname(app), secret):
+                with self.subTest(target=target):
+                    proc, report = run_scan_full(target, "--history")
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIsNotNone(report)
+                    self.assertEqual(report["findings"], expected["findings"])
+
+    def test_history_file_outside_a_repo_fails_cleanly(self):
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as base:
+            app = os.path.join(base, "app.py")
+            with open(app, "w") as fh:
+                fh.write("x = 1\n")
+            # TMPDIR may be inside a checkout. Keep Git from discovering
+            # a repository above this fixture, including through symlinks.
+            with mock.patch.dict(os.environ, {
+                    "GIT_CEILING_DIRECTORIES": os.path.dirname(
+                        os.path.realpath(base))}):
+                proc, report = run_scan_full(app, "--history")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIsNone(report)
+            self.assertIn("--history:", proc.stderr)
+            self.assertIn("not a git repository", proc.stderr.lower())
+            self.assertNotIn("Traceback", proc.stderr)
+
     def test_missing_path_exits_2_and_names_the_path(self):
         base = tempfile.mkdtemp()
         missing = os.path.join(base, "no-such-dir")
@@ -4916,6 +7552,7 @@ class TestScanTargetValidation(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertIsNotNone(report)
             self.assertEqual(report["findings"], [])
+            self.assertEqual(report["summary"]["files_scanned"], 0)
             self.assertIn("scanned 0", proc.stderr)
         finally:
             shutil.rmtree(empty)
@@ -4929,6 +7566,7 @@ class TestScanTargetValidation(unittest.TestCase):
             proc, report = run_scan_full(d)
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(report["findings"], [])
+            self.assertEqual(report["summary"]["files_scanned"], 0)
             self.assertIn("scanned 0", proc.stderr)
         finally:
             shutil.rmtree(d)
@@ -4942,9 +7580,136 @@ class TestScanTargetValidation(unittest.TestCase):
             proc, report = run_scan_full(d)
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(report["findings"], [])
+            self.assertEqual(report["summary"]["files_scanned"], 1)
             self.assertNotIn("scanned 0", proc.stderr)
         finally:
             shutil.rmtree(d)
+
+
+class TestStdinScan(unittest.TestCase):
+    """`scan -` reads piped code (issue #143): the full rule set,
+    inline suppressions, config and exit-code contract behave exactly
+    as for a file scan, with the synthetic filename in reports."""
+
+    def test_eval_via_stdin_reports_eval001(self):
+        """The issue's acceptance criterion: piped eval(x) reports
+        EVAL001 and exits per the normal contract."""
+        code, findings = scan_stdin("eval(x)\n", "--stdin-lang", "py")
+        self.assertEqual(code, 1, "critical EVAL001 must exit 1")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["rule_id"], "EVAL001")
+        self.assertEqual(findings[0]["path"], "<stdin>")
+        self.assertEqual(findings[0]["line"], 1)
+
+    def test_clean_snippet_via_stdin_exits_zero(self):
+        proc, report = run_scan_stdin("x = 1\n", "--stdin-lang", "py")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["summary"]["files_scanned"], 1)
+        self.assertIn("No loophalts found", proc.stdout)
+
+    def test_stdin_filename_guesses_language_and_path(self):
+        code, findings = scan_stdin("eval(x)\n",
+                                    "--stdin-filename", "app.py")
+        self.assertEqual(code, 1)
+        self.assertEqual(findings[0]["rule_id"], "EVAL001")
+        self.assertEqual(findings[0]["path"], "app.py")
+
+    def test_stdin_lang_wins_over_filename(self):
+        # --stdin-lang states the language even when the filename
+        # would guess another one; the filename still names the report.
+        code, findings = scan_stdin("eval(x)\n", "--stdin-lang", "js",
+                                    "--stdin-filename", "app.py")
+        self.assertEqual(code, 1)
+        self.assertEqual(findings[0]["rule_id"], "EVAL001")
+        self.assertEqual(findings[0]["path"], "app.py")
+
+    def test_stdin_csharp_rule_via_stdin_lang(self):
+        # a language added after the issue was filed (C#, #42) works
+        # through --stdin-lang exactly like the original four.
+        code, findings = scan_stdin(
+            'var cmd = new SqlCommand("SELECT * FROM t WHERE id = " + id);\n',
+            "--stdin-lang", "cs")
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            [f["rule_id"] for f in findings], ["SQLI006"],
+            "C# SQL injection must flag through stdin")
+        self.assertEqual(findings[0]["path"], "<stdin>")
+
+    def test_stdin_without_language_exits_2(self):
+        proc, report = run_scan_stdin("eval(x)\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIsNone(report, "no JSON report on a usage error")
+        self.assertIn("--stdin-lang", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_stdin_filename_with_unknown_extension_exits_2(self):
+        proc, report = run_scan_stdin("eval(x)\n",
+                                      "--stdin-filename", "notes.xyz")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIsNone(report)
+        self.assertIn("--stdin-lang", proc.stderr)
+
+    def test_stdin_cannot_combine_with_file_paths(self):
+        proc = subprocess.run(
+            [sys.executable, SCANNER, "scan", "-", SCANNER,
+             "--stdin-lang", "py", "--no-color"],
+            input="eval(x)\n", capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot be combined", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_stdin_inline_suppression_is_honoured(self):
+        code, findings = scan_stdin(
+            "eval(x)  # loophalt:ignore EVAL001\n", "--stdin-lang", "py")
+        self.assertEqual(code, 0)
+        self.assertEqual(findings, [])
+
+    def test_stdin_severity_filter_applies_to_whole_run(self):
+        # SEC002 is high: --severity critical filters it from the
+        # report and the exit code, exactly as for a file scan.
+        code, findings = scan_stdin(
+            'password = "hunter2secret"\n', "--stdin-lang", "py",
+            "--severity", "critical")
+        self.assertEqual(code, 0)
+        self.assertEqual(findings, [])
+
+    def test_stdin_config_disable_from_filename_directory(self):
+        # .loophalt.json in --stdin-filename's directory disables the
+        # rule, as it would for the file itself.
+        d = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(d, ".loophalt.json"), "w") as fh:
+                json.dump({"disable": ["EVAL001"]}, fh)
+            code, findings = scan_stdin(
+                "eval(x)\n", "--stdin-filename",
+                os.path.join(d, "app.py"))
+            self.assertEqual(code, 0)
+            self.assertEqual(findings, [])
+        finally:
+            shutil.rmtree(d)
+
+    def test_stdin_sarif_report_uses_synthetic_path(self):
+        with tempfile.NamedTemporaryFile(suffix=".sarif",
+                                         delete=False) as tmp:
+            out = tmp.name
+        try:
+            proc = subprocess.run(
+                [sys.executable, SCANNER, "scan", "-",
+                 "--sarif", out, "--no-color", "--stdin-lang", "py"],
+                input="eval(x)\n", capture_output=True, text=True,
+                cwd=ROOT)
+            self.assertEqual(proc.returncode, 1)
+            with open(out) as fh:
+                sarif = json.load(fh)
+            results = sarif["runs"][0]["results"]
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["ruleId"], "EVAL001")
+            loc = results[0]["locations"][0]["physicalLocation"]
+            self.assertEqual(
+                loc["artifactLocation"]["uri"], "<stdin>")
+        finally:
+            os.unlink(out)
 
 
 class TestSSRFHttpClients(unittest.TestCase):
@@ -5624,6 +8389,24 @@ class TestMcpServer(unittest.TestCase):
         names = [t["name"] for t in tools["result"]["tools"]]
         self.assertEqual(names, ["scan", "explain_rule", "list_rules"])
 
+    def test_initialize_reports_scanner_version_and_rule_count(self):
+        """Issue #377: initialize must report the scanner's VERSION
+        and the scan tool must advertise the scanner's rule count."""
+        sys.path.insert(0, ROOT)
+        import loophalt
+        init, tools = self._session([
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        ])
+        self.assertEqual(init["result"]["serverInfo"]["version"],
+                         loophalt.VERSION)
+        scan = next(t for t in tools["result"]["tools"]
+                    if t["name"] == "scan")
+        self.assertIn(f"{len(loophalt.RULES)} rules",
+                      scan["description"])
+
     def test_scan_tool_reports_findings(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "app.py")
@@ -5675,6 +8458,334 @@ class TestPriority(unittest.TestCase):
         d = self._finding("SEC002", "high").to_dict()
         self.assertEqual(d["priority"], 60)
         self.assertEqual(d["priority_band"], "P2")
+
+
+class TestIssue392Cmd002DirectSource(unittest.TestCase):
+    """Issue #392: a direct source to a CMD002 sink must get a taint
+    note and rank P1, like the indirect form; a literal stays silent."""
+
+    def test_direct_indirect_and_literal(self):
+        cases = [
+            ("direct.py",
+             "import os, sys\nos.system(sys.argv[1])\n",
+             "sys.argv -> system"),
+            ("indirect.py",
+             "import os, sys\nuser = sys.argv[1]\nos.system(user)\n",
+             "sys.argv[1] -> system"),
+        ]
+        for name, body, expected_taint in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, name), "w") as fh:
+                        fh.write(body)
+                    _code, data = scan_json(tmp)
+                    hits = [f for f in data["findings"]
+                            if f["rule_id"] == "CMD002"]
+                    self.assertEqual(len(hits), 1, name)
+                    self.assertEqual(hits[0]["severity"], "critical")
+                    self.assertEqual(hits[0].get("taint_flow"),
+                                     expected_taint)
+                    self.assertEqual(hits[0].get("priority_band"), "P1")
+        # Literal command stays silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "clean.py"), "w") as fh:
+                fh.write('import os\nos.system("ls")\n')
+            _code, data = scan_json(tmp)
+            self.assertEqual(
+                [f for f in data["findings"] if f["rule_id"] == "CMD002"],
+                [])
+
+
+class TestIssue385Cmd002ShlexQuote(unittest.TestCase):
+    """Issue #385: shlex.quote() sanitises a shell argument, so CMD002
+    must stay silent when the sink argument is (or is built solely
+    from) shlex.quote()-wrapped values — mirroring the
+    escapeshellarg() handling for PHP (issue #263). Partial
+    sanitisation must still fire, naming the unsanitised part."""
+
+    def test_quoted_is_silent(self):
+        cases = [
+            ("quoted.py",
+             "import os, sys, shlex\nuser = sys.argv[1]\n"
+             "os.system(shlex.quote(user))\n"),
+            ("quoted_run.py",
+             "import subprocess, sys, shlex\nuser = sys.argv[1]\n"
+             'subprocess.run("ls " + shlex.quote(user), shell=True)\n'),
+            ("quoted_var.py",
+             "import os, sys, shlex\nuser = sys.argv[1]\n"
+             'cmd = "ls " + shlex.quote(user)\nos.system(cmd)\n'),
+        ]
+        for name, body in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, name), "w") as fh:
+                        fh.write(body)
+                    _code, data = scan_json(tmp)
+                    self.assertEqual(
+                        [f for f in data["findings"]
+                         if f["rule_id"] == "CMD002"],
+                        [], name)
+
+    def test_partial_and_unsanitised_still_fire(self):
+        cases = [
+            ("partial.py",
+             "import os, sys, shlex\nuser = sys.argv[1]\n"
+             "other = sys.argv[2]\n"
+             'os.system(shlex.quote(user) + " " + other)\n',
+             "sys.argv[2] -> system"),
+            ("plain.py",
+             "import os, sys\nuser = sys.argv[1]\nos.system(user)\n",
+             "sys.argv[1] -> system"),
+        ]
+        for name, body, expected_taint in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, name), "w") as fh:
+                        fh.write(body)
+                    _code, data = scan_json(tmp)
+                    hits = [f for f in data["findings"]
+                            if f["rule_id"] == "CMD002"]
+                    self.assertEqual(len(hits), 1, name)
+                    self.assertEqual(hits[0]["severity"], "critical")
+                    self.assertEqual(hits[0].get("taint_flow"),
+                                     expected_taint)
+                    self.assertEqual(hits[0].get("priority_band"), "P1")
+
+
+class TestIssue386Cmd002SecondSinkSameLine(unittest.TestCase):
+    """Issue #386: only the first sink call on a line was reported,
+    so ``os.system(a); os.system(b)`` produced one CMD002 finding
+    instead of two. Every sink on the line must fire with its own
+    taint note; an identical sink repeated on the line still
+    collapses to one finding, and a literal or fully quoted second
+    sink stays silent."""
+
+    def _scan(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "t.py"), "w") as fh:
+                fh.write(body)
+            _code, data = scan_json(tmp)
+            return [f for f in data["findings"]
+                    if f["rule_id"] == "CMD002"]
+
+    def test_two_sinks_same_line_both_fire(self):
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\nb = sys.argv[2]\n"
+            "os.system(a); os.system(b)\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(
+            sorted(h.get("taint_flow") for h in hits),
+            ["sys.argv[1] -> system", "sys.argv[2] -> system"])
+        self.assertTrue(all(h["severity"] == "critical" for h in hits))
+        self.assertTrue(all(h.get("priority_band") == "P1" for h in hits))
+
+    def test_mixed_sinks_same_line_both_fire(self):
+        # os.system + os.popen: a subprocess.run second sink would
+        # also fire, but its taint note carries the pre-existing
+        # "(call|run|Popen|check_output)" wart from the func pattern
+        # (see the note in the prepared work) — out of scope here.
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "b = sys.argv[2]\n"
+            "os.system(a); os.popen(b)\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(
+            sorted(h.get("taint_flow") for h in hits),
+            ["sys.argv[1] -> system", "sys.argv[2] -> popen"])
+
+    def test_identical_sink_twice_collapses_to_one(self):
+        # The collapse must come from dedupe, not from a first-call-only
+        # extractor: both calls have to be extracted first (Sourcery).
+        sys.path.insert(0, ROOT)
+        import loophalt
+        self.assertEqual(
+            loophalt.call_args_all("os.system(a); os.system(a)",
+                                   r"os\.system", lang="py"),
+            ["a", "a"])
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "os.system(a); os.system(a)\n")
+        self.assertEqual(len(hits), 1)
+
+    def test_literal_and_quoted_second_sink_stay_silent(self):
+        # Both calls are extracted (see above); the second one is
+        # judged on its own and stays silent, so the count of one
+        # proves suppression, not a missed extraction (Sourcery).
+        sys.path.insert(0, ROOT)
+        import loophalt
+        self.assertEqual(
+            loophalt.call_args_all('os.system(a); os.system("ls")',
+                                   r"os\.system", lang="py"),
+            ["a", '"ls"'])
+        self.assertEqual(
+            loophalt.call_args_all(
+                "os.system(a); os.system(shlex.quote(b))",
+                r"os\.system", lang="py"),
+            ["a", "shlex.quote(b)"])
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            'os.system(a); os.system("ls")\n')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("taint_flow"),
+                         "sys.argv[1] -> system")
+        hits = self._scan(
+            "import os, sys, shlex\na = sys.argv[1]\n"
+            "b = sys.argv[2]\n"
+            "os.system(a); os.system(shlex.quote(b))\n")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("taint_flow"),
+                         "sys.argv[1] -> system")
+
+    def test_distinct_sinks_same_taint_note_stay_separate(self):
+        # CodeRabbit: os.system(a) and os.system("echo " + a) share
+        # the taint note "sys.argv[1] -> system", so _dedupe_findings
+        # collapsed them to one finding. The per-call identity keeps
+        # distinct sinks separate.
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "os.system(a); os.system(\"echo \" + a)\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sorted(h.get("call") for h in hits),
+                         ['"echo " + a', "a"])
+        self.assertTrue(all(h.get("taint_flow") == "sys.argv[1] -> system"
+                            for h in hits))
+
+    def test_nested_sink_inside_shlex_quote_still_fires(self):
+        # CodeRabbit Major: the outer call is sanitised away, so
+        # without a nested scan the inner sink is missed entirely.
+        hits = self._scan(
+            "import os, sys, shlex\ncmd = sys.argv[1]\n"
+            "x = os.popen(shlex.quote(os.popen(cmd).read()))\n")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("taint_flow"),
+                         "sys.argv[1] -> popen")
+        self.assertEqual(hits[0].get("call"), "cmd")
+
+    def test_nested_sink_plain_nesting_both_fire(self):
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "os.system(os.system(a))\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sorted(h.get("call") for h in hits),
+                         ["a", "os.system(a)"])
+
+    def test_sink_shaped_text_in_comment_and_string_stays_silent(self):
+        # Sourcery: a second sink named only in a comment or a string
+        # is text that does not run.
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "b = sys.argv[2]\n"
+            "os.system(a)  # os.system(b)\n")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("taint_flow"),
+                         "sys.argv[1] -> system")
+        hits = self._scan(
+            "import os, sys\na = sys.argv[1]\n"
+            "b = sys.argv[2]\n"
+            'os.system(a); x = "os.system(b)"\n')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("taint_flow"),
+                         "sys.argv[1] -> system")
+        # A sink named only in a comment line never fires.
+        hits = self._scan(
+            "import os, sys\nb = sys.argv[2]\n"
+            "# os.system(b)\n")
+        self.assertEqual(hits, [])
+
+
+class TestIssue386Cmd001SecondSinkSameLine(unittest.TestCase):
+    """Issue #386: the JavaScript half — only the first exec/spawn
+    call on a line was reported, so ``exec(a); exec(b)`` produced one
+    CMD001 finding instead of two. CMD001 now uses the same all-calls
+    loop as CMD002, with its own taint note per call.
+    """
+
+    def _scan(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "t.js"), "w") as fh:
+                fh.write(body)
+            _code, data = scan_json(tmp)
+            return [f for f in data["findings"]
+                    if f["rule_id"] == "CMD001"]
+
+    def test_two_exec_sinks_same_line_both_fire(self):
+        hits = self._scan(
+            "const { exec } = require('child_process');\n"
+            "const a = process.argv[2];\n"
+            "const b = process.argv[3];\n"
+            "exec(a); exec(b);\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sorted(h.get("call") for h in hits), ["a", "b"])
+        self.assertTrue(all(h["severity"] == "critical" for h in hits))
+        self.assertTrue(all(h.get("priority_band") == "P1" for h in hits))
+
+    def test_distinct_exec_sinks_same_taint_stay_separate(self):
+        hits = self._scan(
+            "const { exec } = require('child_process');\n"
+            "const a = process.argv[2];\n"
+            'exec(a); exec("ls " + a);\n')
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sorted(h.get("call") for h in hits),
+                         ['"ls " + a', "a"])
+
+    def test_literal_second_exec_stays_silent(self):
+        hits = self._scan(
+            "const { exec } = require('child_process');\n"
+            "const a = process.argv[2];\n"
+            'exec(a); exec("ls");\n')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].get("call"), "a")
+
+    def test_two_spawn_sinks_same_line_both_fire(self):
+        hits = self._scan(
+            "const { spawn } = require('child_process');\n"
+            "const a = process.argv[2];\n"
+            "const b = process.argv[3];\n"
+            "spawn(a); spawn(b);\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(sorted(h.get("call") for h in hits), ["a", "b"])
+
+
+class TestIssue384Cmd003DirectSource(unittest.TestCase):
+    """Issue #384: a direct source to a CMD003 sink must fire with a
+    taint note, like the indirect form; literals stay silent."""
+
+    def test_direct_indirect_and_literal(self):
+        header = ('package main\nimport "os/exec"\nimport "os"\n'
+                  "func main() { ")
+        cases = [
+            ("direct_sh.go",
+             header + 'exec.Command("sh", "-c", os.Args[1]) }\n',
+             "critical", "P1"),
+            ("direct_arg.go",
+             header + 'exec.Command("ls", os.Args[1]) }\n',
+             "high", "P2"),
+            ("direct_concat.go",
+             header + 'exec.Command("sh", "-c", "ls "+os.Args[1]) }\n',
+             "critical", "P1"),
+        ]
+        for name, body, severity, band in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, name), "w") as fh:
+                        fh.write(body)
+                    _code, data = scan_json(tmp)
+                    hits = [f for f in data["findings"]
+                            if f["rule_id"] == "CMD003"]
+                    self.assertEqual(len(hits), 1, name)
+                    self.assertEqual(hits[0]["severity"], severity)
+                    self.assertEqual(hits[0].get("taint_flow"),
+                                     "os.Args -> exec.Command")
+                    self.assertEqual(hits[0].get("priority_band"), band)
+        # Literal commands stay silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "clean.go"), "w") as fh:
+                fh.write(header + 'exec.Command("sh", "-c", "ls") }\n'
+                         'func other() { exec.Command("ls", "-l") }\n')
+            _code, data = scan_json(tmp)
+            self.assertEqual(
+                [f for f in data["findings"] if f["rule_id"] == "CMD003"],
+                [])
 
 
 class TestVariableMediatedSqliXss(unittest.TestCase):
@@ -5758,6 +8869,52 @@ class TestVariableMediatedSqliXss(unittest.TestCase):
         php = ('<?php\nfunction a() {\n  $sql = "SELECT 1";\n  $conn->query($sql);\n}\n'
                'function b($id) {\n  $sql = "x " . $id;\n  echo $sql;\n}\n')
         self.assertEqual(ids("php", php, loophalt._sqli_php), [])
+
+
+
+class TestSqliWrappedCall(unittest.TestCase):
+    """Issue #262: SQLI001 must fire when a sink call wraps across lines."""
+
+    def test_wrapped_call_sqli001(self):
+        sys.path.insert(0, ROOT)
+        import loophalt
+
+        def ids(lang, src):
+            ctx = loophalt.Ctx(f"t.{lang}", lang, src.splitlines())
+            return [(f.rule_id, f.line) for f in loophalt._sqli_js(ctx)]
+
+        # The issue repro: inline concatenation split across lines.
+        wrapped = ('const rows = await db.query(\n'
+                   '  "SELECT * FROM users WHERE id = " + req.params.id\n'
+                   ');\n')
+        self.assertEqual(ids("js", wrapped), [("SQLI001", 1)])
+        # Template literal split across lines.
+        wrapped_tpl = ('db.query(\n'
+                       '  `SELECT * FROM users WHERE id = ${req.params.id}`\n'
+                       ');\n')
+        self.assertEqual(ids("js", wrapped_tpl), [("SQLI001", 1)])
+        # Tainted variable passed on the continuation line.
+        wrapped_var = ('const id = req.params.id;\n'
+                       'db.query(\n'
+                       '  "SELECT * FROM users WHERE id = " + id\n'
+                       ');\n')
+        self.assertEqual(ids("js", wrapped_var), [("SQLI001", 2)])
+        # .execute wraps the same way.
+        wrapped_exec = ('db.execute(\n'
+                        '  "SELECT * FROM t WHERE id = " + req.params.id\n'
+                        ');\n')
+        self.assertEqual(ids("js", wrapped_exec), [("SQLI001", 1)])
+        # Safe: constant query wrapped across lines must not flag.
+        safe = ('db.query(\n'
+                '  "SELECT * FROM users"\n'
+                ');\n')
+        self.assertEqual(ids("js", safe), [])
+        # Safe: placeholder query with a tainted variable, wrapped.
+        safe_ph = ('const id = req.params.id;\n'
+                   'db.query(\n'
+                   '  "SELECT * FROM users WHERE id = ?", [id]\n'
+                   ');\n')
+        self.assertEqual(ids("js", safe_ph), [])
 
 
 
