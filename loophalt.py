@@ -26,6 +26,18 @@ Usage:
     into a single report. A file reachable through two of the paths is
     scanned and reported once.
 
+    Standard input (issue #143) — scan piped code instead of a file:
+
+    echo 'eval(x)' | python3 loophalt.py scan - --stdin-lang py
+    git show HEAD:file.py | python3 loophalt.py scan - --stdin-filename file.py
+
+    `-` is the only path in a stdin scan. `--stdin-lang` states the
+    language (cs, js, py, go, php, rb, tf, yaml, docker); `--stdin-filename`
+    guesses it from the extension instead and is also the path shown in
+    reports. The full rule set, inline suppressions, config and exit-code
+    contract behave exactly as for a file scan; the report path is
+    `<stdin>` when no --stdin-filename is given.
+
 Exit code is 1 when any critical/high finding exists (CI-friendly), else 0.
 
 Taint tracking (v1): single-file, intra-procedural. Variables assigned from
@@ -63,11 +75,23 @@ VERSION = "1.4.0"
 # v6: Ruby TLS checks require rescanning previously clean Ruby files.
 # v6: JWT002 now checks Ruby files, so previous caches need rescanning.
 # v7: EXC001 now checks PHP files, so previous caches need rescanning.
-CACHE_VERSION = 7
+# v9: ERR001 now checks Ruby files, so previous caches need rescanning.
+# v10: C# support added five new rules, so previous caches need rescanning.
+# v11: DOS001 is a new rule, so previous caches need rescanning.
+# v13: CMD002 learned shlex.quote() (issue #385), so previously
+# flagged sanitised commands are now silent and caches need rescanning.
+# v14: ZIP001 was ported to Go (issue #158), and CMD002 now reports
+# every sink call on a line (issue #386), so previously missed second
+# sinks are now reported and caches need rescanning.
+# v15: review fixes for #386 — CMD001 reports every JS sink on a line
+# too, nested sinks are reported, sink-shaped text in strings/comments
+# stays silent, and distinct same-line sinks keep separate findings —
+# so caches written before these changes are rescanned.
+CACHE_VERSION = 16
 
 # Home of the rule docs: the README rules table carries one named anchor
 # per rule (<a name="rule-sec001">), so every rule links to its own row.
-RULE_DOC_URL = "https://github.com/rootsiemen/loophalt"
+RULE_DOC_URL = "https://github.com/loophalt/loophalt"
 
 
 def rule_help_uri(rule_id):
@@ -86,10 +110,11 @@ class Finding:
     """One detected loophalt."""
 
     __slots__ = ("rule_id", "severity", "title", "path", "line", "snippet",
-                 "why", "fix", "taint", "trace", "cwe", "_threshold_severity")
+                 "why", "fix", "taint", "trace", "cwe", "_threshold_severity",
+                 "call")
 
     def __init__(self, rule_id, severity, title, path, line, snippet,
-                 why, fix, taint=None, cwe=None, trace=None):
+                 why, fix, taint=None, cwe=None, trace=None, call=None):
         self.rule_id = rule_id
         self.severity = severity
         self.title = title
@@ -100,6 +125,13 @@ class Finding:
         self.fix = fix              # how to fix it
         self.taint = taint          # e.g. "req.query.q -> query" or None
         self.trace = trace          # [(line, label), ...] taint hops or None
+        # Argument text of the sink call that produced this finding
+        # (issue #386): two findings from one rule on one line share
+        # the snippet, so without it _dedupe_findings collapses
+        # distinct same-line sinks with the same taint note into one.
+        # Only the CMD rules set it; None keeps every other rule's
+        # dedupe behaviour exactly as before.
+        self.call = call
         self._threshold_severity = severity
         # CWE id: usually the rule's CWE (RULE_CWE), but a rule may
         # override it per finding when one rule reports distinct
@@ -140,9 +172,11 @@ class Finding:
         return "P4"
 
     def to_dict(self):
+        # Findings with no CWE (e.g. custom rules, which config
+        # files cannot map — issue #379) omit the key instead of
+        # emitting an empty string, so consumers never see "cwe": "".
         d = {
             "rule_id": self.rule_id,
-            "cwe": self.cwe,
             "severity": self.severity,
             "title": self.title,
             "path": self.path,
@@ -153,11 +187,15 @@ class Finding:
             "priority": self.priority_score(),
             "priority_band": self.priority_band(),
         }
+        if self.cwe:
+            d["cwe"] = self.cwe
         if self.taint:
             d["taint_flow"] = self.taint
         if self.trace:
             d["taint_trace"] = [{"line": ln, "step": label}
                                 for ln, label in self.trace]
+        if self.call is not None:
+            d["call"] = self.call
         return d
 
 
@@ -271,6 +309,8 @@ LANG_BY_EXT = {
     ".php": "php", ".phtml": "php",
     ".rb": "rb", ".erb": "rb",  # ERB templates scanned as plain Ruby text
     ".rake": "rb", ".gemspec": "rb",    # plain Ruby under another name
+    ".cs": "cs",                          # C# (issue #42)
+    ".rs": "rs",                        # Rust (issue #43)
     ".tf": "tf",                          # Terraform (IaC wave, 2026-12-01)
     ".yaml": "yaml", ".yml": "yaml",    # Kubernetes manifests live here
 }
@@ -407,9 +447,13 @@ TAINT_SOURCES = {
     # SQL sink, not a source, and w.Header().Get( reads response
     # headers the handler itself set.
     "go": [
-        r"r\.URL\.Query\(\)",
-        r"r\.FormValue\s*\(",
-        r"r\.PostFormValue\s*\(",
+        # The *http.Request receiver is usually `r`, but handlers also
+        # name it `req` or `request` — the same reads from those
+        # receivers are tainted too (issue #157 review). The lookbehind
+        # keeps myrequest.URL.Query() out.
+        r"(?<![A-Za-z0-9_])(?:r|req|request)\.URL\.Query\(\)",
+        r"(?<![A-Za-z0-9_])(?:r|req|request)\.FormValue\s*\(",
+        r"(?<![A-Za-z0-9_])(?:r|req|request)\.PostFormValue\s*\(",
         r"os\.Args\b",
         # gin: *gin.Context, usually `c` (sometimes `ctx`).
         r"(?<![A-Za-z0-9_])(c|ctx)\.(Query|DefaultQuery|Param|PostForm|DefaultPostForm|GetHeader|Cookie)\s*\(",
@@ -435,14 +479,40 @@ TAINT_SOURCES = {
         r"\$_FILES\b",
         r"php://input\b",
     ],
-    # Ruby (Rails / Sinatra): request params, cookies, body, stdin
+    # Ruby (Rails / Sinatra): request params, cookies, body, headers, stdin.
+    # request.headers is attacker-controlled input too: copying one
+    # into a response header is CRLF001 (issue #298 follow-up).
     "rb": [
         r"\bparams\b",
         r"\bcookies\b",
-        r"request\.(body|params)\b",
+        r"request\.(body|params|headers)\b",
         r"\bSTDIN\b",
         r"\$stdin\.gets\b",
         r"(?<![\w.])gets\b",
+    ],
+    # C# (ASP.NET / .NET): request query/form/headers, the HttpContext
+    # request, console input and Main's args. The receiver is usually
+    # `Request`, sometimes `HttpContext.Request`; `Request.QueryString`
+    # is the raw query string. `args` only counts when indexed
+    # (`args[0]`): a bare parameter named args is not user input.
+    "cs": [
+        r"(?<![\w.])Request\.(Query|Form|Headers|Params|Cookies|QueryString|Body)\b",
+        r"HttpContext\.Request\b",
+        r"Console\.ReadLine\s*\(",
+        r"Environment\.GetCommandLineArgs\s*\(",
+        r"(?<![\w.])args\s*\[",
+    ],
+    # Rust (issue #43): CLI args and stdin reads, plus web-framework
+    # extractors (axum Query/Json/Form/Path, actix-web web::Query/...).
+    # Extractors usually arrive as handler parameters, which the
+    # assignment-based taint model cannot seed without call sites —
+    # the patterns below still catch `let q = Query(...)` bindings and
+    # direct use in a sink call via ctx.flow()'s direct-source check.
+    "rs": [
+        r"(?<![A-Za-z0-9_:])(?:std::)?env::args\s*\(",
+        r"(?<![A-Za-z0-9_:])(?:std::)?io::stdin\s*\(",
+        r"(?<![A-Za-z0-9_:])(Query|Json|Form|Path)\s*\(",
+        r"(?<![A-Za-z0-9_:])web::(?:Query|Json|Form|Path)\b",
     ],
 }
 
@@ -470,6 +540,18 @@ ASSIGN_PATTERNS = {
         # conditional assignment counts as a source assignment too.
         r"([@$]{1,2}[A-Za-z_]\w*)\s*(?:\|\|=|&&=|=)\s*(.+)",
         r"([A-Za-z_]\w*)\s*(?:\|\|=|&&=|=)\s*(.+)",
+    ],
+    # C#: `string id = Request.Query["id"];` / `var x = ...` — the type
+    # prefix is skipped by the search, which lands on `id = ...`.
+    # Same shape as Java (issue #22) and Python.
+    "cs": [
+        r"([A-Za-z_]\w*)\s*=\s*(.+)",
+    ],
+    "rs": [
+        # let x = ... / let mut x: Type = ... (type annotation optional)
+        r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(.+)",
+        # plain re-assign: x = ...
+        r"([A-Za-z_]\w*)\s*=\s*(?![=>])(.+)",
     ],
 }
 
@@ -860,8 +942,21 @@ def _rb_mask_regex_literals(text):
 
 
 def _rb_has_live_interp(span_text):
-    """True if an interpolating string span holds an unescaped #{...}."""
-    return re.search(r"(?<!\\)#\{", span_text) is not None
+    """True if an interpolating string span holds an unescaped #{...}.
+
+    A `#{` is escaped only by an ODD run of immediately preceding
+    backslashes: `\\#{...}` is an escaped backslash followed by live
+    interpolation, so it still counts.
+    """
+    for m in re.finditer(r"#\{", span_text):
+        backslashes = 0
+        j = m.start() - 1
+        while j >= 0 and span_text[j] == "\\":
+            backslashes += 1
+            j -= 1
+        if backslashes % 2 == 0:
+            return True
+    return False
 
 
 def _rb_strip_literals(text):
@@ -911,42 +1006,256 @@ def _rb_interp_present(text, shell=False):
 def _source_hit(rhs, lang):
     if lang == "rb":
         rhs = _rb_strip_literals(rhs)
+    elif lang == "rs":
+        # a source pattern named inside a string literal is inert text
+        rhs = _rs_strip_strings(rhs)
     return any(re.search(p, rhs) for p in TAINT_SOURCES[lang])
 
 
-def _rb_code_line(line):
-    """Ruby line with comments stripped, string-aware.
+def _rs_char_literal(line, i):
+    """True if the `'` at line[i] opens a Rust char literal, not a lifetime.
+
+    A lifetime is `'` + identifier with no closing quote (e.g. `&'static`,
+    `&'a`); a char literal is `'x'`, an escape (`'\\n'`, `'\\u{...}'`), or
+    `'` + identifier + `'`.
+    """
+    if i + 1 >= len(line):
+        return False
+    if line[i + 1] == "\\":
+        return True
+    j = i + 1
+    while j < len(line) and (line[j].isalnum() or line[j] == "_"):
+        j += 1
+    return j > i + 1 and j < len(line) and line[j] == "'"
+
+
+def _rs_strip_strings(text):
+    """Rust text with string-literal contents blanked.
+
+    A tainted name that merely appears inside a literal ("echo cmd") is
+    inert text, not a variable reference — blanking it keeps flow checks
+    from matching it. `{...}` interpolations of a `format!` string are
+    live code and are kept; other literal contents (including char
+    literals) are dropped. Lifetimes (`&'static`) are not strings.
+    Raw strings (`r"..."`, `r#"..."#`) and byte strings (`b"..."`) are
+    blanked the same way.
+    """
+    out = []
+    i, n = 0, len(text)
+
+    def _blank_dq(start, is_format):
+        """(end, blanked) for a "..." string starting at start."""
+        j = start + 1
+        parts = ['"']
+        while j < n:
+            c = text[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == '"':
+                return j + 1, "".join(parts) + '"'
+            if is_format and c == "{":
+                if j + 1 < n and text[j + 1] == "{":
+                    j += 2  # escaped literal brace
+                    continue
+                k = text.find("}", j + 1)
+                if k == -1:
+                    return n, "".join(parts) + '"'
+                parts.append(text[j:k + 1])
+                j = k + 1
+                continue
+            if is_format and c == "}" and j + 1 < n and text[j + 1] == "}":
+                j += 2  # escaped literal brace
+                continue
+            j += 1
+        return n, "".join(parts) + '"'
+
+    def _blank_raw(start, hashes, is_format):
+        """(end, blanked) for a raw string starting at start."""
+        closer = '"' + '#' * hashes
+        j = start + 1
+        parts = ['"']
+        while j < n:
+            if text.startswith(closer, j):
+                return j + len(closer), "".join(parts) + closer
+            c = text[j]
+            if is_format and c == "{":
+                if j + 1 < n and text[j + 1] == "{":
+                    j += 2
+                    continue
+                k = text.find("}", j + 1)
+                if k == -1:
+                    return n, "".join(parts) + closer
+                parts.append(text[j:k + 1])
+                j = k + 1
+                continue
+            if is_format and c == "}" and j + 1 < n and text[j + 1] == "}":
+                j += 2
+                continue
+            j += 1
+        return n, "".join(parts) + closer
+
+    while i < n:
+        ch = text[i]
+        start = None
+        hashes = 0
+        raw = False
+        if ch == "r" and i + 1 < n and text[i + 1] == '"':
+            start, raw = i + 1, True
+        elif ch == "r" and i + 1 < n and text[i + 1] == "#":
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                start, hashes, raw = j, j - (i + 1), True
+        elif ch == "b" and i + 2 < n and text[i + 1] == "r" \
+                and text[i + 2] == '"':
+            start, raw = i + 2, True
+        elif ch == "b" and i + 2 < n and text[i + 1] == "r" \
+                and text[i + 2] == "#":
+            j = i + 2
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                start, hashes, raw = j, j - (i + 2), True
+        elif ch == "b" and i + 1 < n and text[i + 1] == '"':
+            start = i + 1
+        if start is not None:
+            is_format = bool(re.search(r"format!\s*\($", text[:start]))
+            out.append(text[i:start])
+            if raw:
+                end, blanked = _blank_raw(start, hashes, is_format)
+            else:
+                end, blanked = _blank_dq(start, is_format)
+            out.append(blanked)
+            i = end
+            continue
+        if ch == '"':
+            is_format = bool(re.search(r"format!\s*\($", text[:i]))
+            end, blanked = _blank_dq(i, is_format)
+            out.append(blanked)
+            i = end
+            continue
+        if ch == "'":
+            if _rs_char_literal(text, i):
+                j = i + 1
+                while j < n:
+                    if text[j] == "\\":
+                        j += 2
+                        continue
+                    if text[j] == "'":
+                        break
+                    j += 1
+                out.append("''")
+                i = j + 1 if j < n else n
+                continue
+            out.append(ch)  # lifetime: not a string
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _rs_format_taint(rhs, tainted):
+    """Tainted var flowing through a Rust format!/concat build, or None.
+
+    `format!("...{}", x)` and `"a" + &x` build a new string from x, so
+    the result carries x's taint; other calls may sanitize, so only
+    these string-building shapes propagate. String contents are blanked
+    first: a tainted name that merely appears inside a literal is inert.
+    """
+    blank = _rs_strip_strings(rhs)
+    if "format!" not in blank and not (
+            "+" in blank and ('""' in blank or "+ &" in blank
+                              or "+&" in blank)):
+        return None
+    return tainted_in_call(blank, tainted)
+
+
+# RHS shapes of a dynamically-built Rust string (without the `lhs =`).
+_RS_CONCAT_RES = [
+    # "<lit>" [+ .to_string()/.to_owned()] + non-literal
+    r'"(?:[^"\\]|\\.)*"\s*(?:\.\s*(?:to_string|to_owned)\s*\(\s*\))?'
+    r'\s*\+\s*(?![\s"])',
+    # String::from("<lit>") + non-literal
+    r'String::from\s*\(\s*"(?:[^"\\]|\\.)*"\s*\)\s*\+\s*(?![\s"])',
+    # <expr> + "<lit>"
+    r"[A-Za-z_][\w.\[\]()]*\s*\+\s*\"",
+]
+
+
+def _rs_rhs_built(rhs):
+    """True if a Rust assignment RHS builds a string dynamically.
+
+    A `format!` with a literal format string and no `{}` placeholder is
+    a constant, not a build; a `format!` over a variable template stays
+    a build (its contents are unknown).
+    """
+    if "format!" in rhs:
+        m = re.search(r'format!\s*\(\s*"([^"\\]*(?:\\.[^"\\]*)*)"', rhs)
+        if m is not None and "{" not in m.group(1):
+            return False
+        return True
+    return any(re.search(p, rhs) for p in _RS_CONCAT_RES)
+
+
+def _rs_extractor_param(part):
+    """(extractor, param) if a Rust handler parameter carries web input.
+
+    Axum destructured `Query(params): Query<Params>` and actix/plain
+    `path: web::Path<String>` — the parameter itself is the request
+    input, with no call site to seed it from. Anything else is None.
+    """
+    m = re.match(
+        r"\s*(?:web::)?(Query|Json|Form|Path)\s*\(\s*(?:mut\s+)?"
+        r"([A-Za-z_]\w*)\s*\)", part)
+    if m:
+        return m.group(1), m.group(2)
+    m = re.match(
+        r"\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*&?\s*(?:web::)?"
+        r"(Query|Json|Form|Path)\b", part)
+    if m:
+        return m.group(2), m.group(1)
+    return None
+
+
+def _rb_code_text(text):
+    """Ruby text with comments stripped, string-aware across lines.
 
     `#` starts a comment only outside a string: a `#` inside
     `"..."`, `'...'` or backticks is literal text (e.g. `"user #1"`),
-    and `#{...}` inside `"..."`/backticks is live interpolation that
+    and `#{...}` inside `"..."/backticks is live interpolation that
     must survive. `%x`/`%q`/`%Q`/`%w`/`%i`/`%r`/`%s` literals are
     consumed as strings too, so a `#` inside `%x[echo #tag]` does not
-    truncate the command.
+    truncate the command. Unlike the old per-line stripper, a string
+    opened on one line keeps consuming later lines until it closes,
+    so a `#` (or `#{...}`) on a continuation line of a multi-line
+    `%Q{...}` is string content, not a comment.
     """
     out = []
-    i, n = 0, len(line)
+    i, n = 0, len(text)
     pairs = {"(": ")", "[": "]", "{": "}", "<": ">"}
 
     def _consume_string(j, quote):
         """Copy a quoted string starting at j; return the end index."""
-        out.append(line[j])
+        out.append(text[j])
         j += 1
         while j < n:
-            c = line[j]
+            c = text[j]
             if c == "\\":
-                out.append(line[j:j + 2])
+                out.append(text[j:j + 2])
                 j += 2
                 continue
             if quote in "\"`" and c == "#" and j + 1 < n \
-                    and line[j + 1] == "{":
+                    and text[j + 1] == "{":
                 out.append("#{")
                 j += 2
                 depth = 1
                 while j < n and depth:
-                    c2 = line[j]
+                    c2 = text[j]
                     if c2 == "\\":
-                        out.append(line[j:j + 2])
+                        out.append(text[j:j + 2])
                         j += 2
                         continue
                     if c2 in "\"'`":
@@ -968,23 +1277,23 @@ def _rb_code_line(line):
     def _consume_percent(j):
         """Copy a %x/%q/... (or bare %...) literal starting at j.
 
-        Returns the end index. The delimiter is line[j+2] after a kind
-        letter (%x, %q, ...), or line[j+1] for a bare %() literal.
+        Returns the end index. The delimiter is text[j+2] after a kind
+        letter (%x, %q, ...), or text[j+1] for a bare %() literal.
         """
-        if line[j + 1] in "xqQwirs":
-            d = line[j + 2]
-            out.append(line[j:j + 3])
+        if text[j + 1] in "xqQwirs":
+            d = text[j + 2]
+            out.append(text[j:j + 3])
             j += 3
         else:
-            d = line[j + 1]
-            out.append(line[j:j + 2])
+            d = text[j + 1]
+            out.append(text[j:j + 2])
             j += 2
         if d in pairs:
             depth = 1
             while j < n:
-                c = line[j]
+                c = text[j]
                 if c == "\\":
-                    out.append(line[j:j + 2])
+                    out.append(text[j:j + 2])
                     j += 2
                     continue
                 if c == d:
@@ -998,9 +1307,9 @@ def _rb_code_line(line):
                 j += 1
             return j
         while j < n:
-            c = line[j]
+            c = text[j]
             if c == "\\":
-                out.append(line[j:j + 2])
+                out.append(text[j:j + 2])
                 j += 2
                 continue
             out.append(c)
@@ -1010,7 +1319,7 @@ def _rb_code_line(line):
         return j
 
     while i < n:
-        ch = line[i]
+        ch = text[i]
         if ch in "\"'`":
             i = _consume_string(i, ch)
             continue
@@ -1018,26 +1327,30 @@ def _rb_code_line(line):
             # %x/%q/%w/... or bare %(...) string literal — but only in
             # value position, not `a % b` (modulo): the previous
             # non-space char must not end an expression.
-            nxt = line[i + 1]
+            nxt = text[i + 1]
             if (nxt in "xqQwirs" and i + 2 < n
-                    and not line[i + 2].isalnum()
-                    and line[i + 2] not in " \t\r\n") \
+                    and not text[i + 2].isalnum()
+                    and text[i + 2] not in " \t\r\n") \
                     or (nxt not in " \t\r\n" and not nxt.isalnum()
                         and nxt not in "\"'`"):
                 k = i - 1
-                while k >= 0 and line[k] in " \t":
+                while k >= 0 and text[k] in " \t\r\n":
                     k -= 1
-                if k < 0 or line[k] in "=([,{;!&|<>+-*/%?:~^":
+                if k < 0 or text[k] in "=([,{;!&|<>+-*/%?:~^":
                     i = _consume_percent(i)
                     continue
         if ch == "#":
-            break
+            # Comment runs to the end of this line only; the newline
+            # itself is kept so later lines keep their positions.
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+            continue
         out.append(ch)
         i += 1
     return "".join(out)
 
 
-def _strip_line_comment(line, markers):
+def _strip_line_comment(line, markers, lang=None):
     """Line up to its first comment marker that lies outside a string.
 
     Splitting on the marker alone also cuts one inside a literal, which
@@ -1049,6 +1362,10 @@ def _strip_line_comment(line, markers):
     quote inside one (``/* don't */``) cannot flip the state and keep a
     real trailing comment alive, which would taint an assignment from
     the comment's own text.
+
+    For Rust, a lifetime apostrophe (`&'static`) is not a string
+    delimiter: it must not open quote state and swallow the rest of
+    the line.
     """
     in_str = None
     in_block = False
@@ -1077,6 +1394,10 @@ def _strip_line_comment(line, markers):
             i += 2
             continue
         if ch in "\"'`":
+            if ch == "'" and lang == "rs" \
+                    and not _rs_char_literal(line, i):
+                i += 1  # Rust lifetime: not a string
+                continue
             in_str = ch
             i += 1
             continue
@@ -1086,16 +1407,25 @@ def _strip_line_comment(line, markers):
     return line
 
 
+def _rb_code_line(line):
+    """Ruby line with comments stripped, string-aware."""
+    return _rb_code_text(line)
+
+
 def _code_line(line, lang):
-    """Line with comments stripped (Go //, Ruby # outside strings).
+    """Line with comments stripped (Go/C# //, Ruby # outside strings).
 
     A comment naming a source (e.g. `# params are validated`) must not
     taint an assignment, and a sink named only in a comment must not
     flag. Ruby `#{...}` interpolation is kept: `#` followed by `{`
     inside a string is code, not a comment.
     """
-    if lang == "go":
-        return _strip_line_comment(line, ("//",))
+    if lang in ("go", "rs"):
+        return _strip_line_comment(line, ("//",), lang)
+    if lang == "cs":
+        # C# uses // line comments like Go; a sink or source named only
+        # in a comment must stay silent (issue #42).
+        return _strip_line_comment(line, ("//",), lang)
     if lang == "rb":
         return _rb_code_line(line)
     return line
@@ -1129,14 +1459,18 @@ def _in_string(line, pos, lang=None):
                 continue
             if ch == in_str:
                 in_str = None
-        elif lang in ("js", "go", "php") and line.startswith("//", i):
+        elif lang in ("js", "go", "php", "cs", "rs") and line.startswith("//", i):
             return True  # rest of the line is a comment
-        elif lang in ("js", "go", "php") and line.startswith("/*", i):
+        elif lang in ("js", "go", "php", "cs", "rs") and line.startswith("/*", i):
             in_block_comment = True
             i += 2
             continue
         elif ch in "\"'`":
-            in_str = ch
+            if ch == "'" and lang == "rs" \
+                    and not _rs_char_literal(line, i):
+                pass  # Rust lifetime (e.g. &'static): not a string
+            else:
+                in_str = ch
         i += 1
     return in_str is not None or in_block_comment
 
@@ -1149,31 +1483,117 @@ def _assign_match(code, pat, lang=None):
     return None
 
 
+def _rb_statement_spans(code):
+    """[(start_offset, statement)] for each `;`/newline-separated part.
+
+    Splitting is string-aware via `_rb_string_spans`, so a `;` or
+    newline inside a `%Q{...; ...}` literal (any delimiter) never
+    splits it, while a multi-line `%Q` assignment stays one statement
+    and a newline between two real statements still separates them.
+    """
+    spans = _rb_string_spans(code)
+    parts, start, i, s = [], 0, 0, 0
+    while i < len(code):
+        while s < len(spans) and spans[s][1] <= i:
+            s += 1
+        if s < len(spans) and spans[s][0] <= i < spans[s][1]:
+            i = spans[s][1]
+            continue
+        if code[i] in ";\n":
+            parts.append((start, code[start:i]))
+            start = i + 1
+        i += 1
+    parts.append((start, code[start:]))
+    return [(o, p) for o, p in parts if p.strip()]
+
+
 def _rb_statements(code):
-    """Split Ruby code on `;` outside string literals.
+    """Split Ruby code on `;` and newlines outside string literals.
 
     One physical line can hold several statements (`a = 1; b =
     params[:x]`); taint must be tracked per statement, in order, or a
     later statement's source taints the wrong variable and the earlier
     statement's clean reassignment is never seen.
     """
-    parts, start, i, in_str = [], 0, 0, None
-    while i < len(code):
-        ch = code[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-        elif ch in "\"'`":
-            in_str = ch
-        elif ch == ";":
-            parts.append(code[start:i])
-            start = i + 1
+    return [stmt for _, stmt in _rb_statement_spans(code)]
+
+
+_RB_ASSIGN_PAT = (r"([@$]{0,2}[A-Za-z_]\w*)\s*"
+                  r"(\|\|=|&&=|=(?![=>]))\s*(.+)")
+
+
+def _rb_assign_match(stmt, spans=None, base=0):
+    """(var, op, rhs) for the first assignment in a Ruby statement.
+
+    The variable token keeps its sigil — `@q`, `@@q` and `$q` are
+    distinct from the bare local `q` — and a match whose variable
+    starts inside a string span is skipped in favour of a later real
+    assignment in the same statement, so printed text such as
+    `puts 'q = "safe"'` never clears formatted state. `spans` (from
+    `_rb_string_spans` on the whole text, with `base` the statement's
+    offset) avoids recomputing spans per statement.
+    """
+    if spans is None:
+        spans = _rb_string_spans(stmt)
+    for m in re.finditer(_RB_ASSIGN_PAT, stmt, re.DOTALL):
+        pos = base + m.start()
+        if any(a <= pos < b for a, b, _ in spans):
+            continue
+        return m.group(1), m.group(2), m.group(3)
+    return None
+
+
+def _rb_hash_literal(rhs):
+    """True if rhs is (only) a hash literal, possibly unterminated.
+
+    `{name: x}` is a hash; `{sql: x}[:sql]` hands back the stored
+    value, not the hash, so it must not earn the hash exemption. An
+    unterminated `{` counts as a hash: the literal was cut by
+    statement splitting and continues in a later statement.
+    """
+    s = rhs.strip()
+    if not s.startswith("{"):
+        return False
+    spans = _rb_string_spans(s)
+    depth, i, p = 0, 0, 0
+    while i < len(s):
+        while p < len(spans) and spans[p][1] <= i:
+            p += 1
+        if p < len(spans) and spans[p][0] <= i < spans[p][1]:
+            i = spans[p][1]
+            continue
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return not s[i + 1:].strip()
         i += 1
-    parts.append(code[start:])
-    return [p for p in parts if p.strip()]
+    return True
+
+
+def _rb_truthiness(rhs, truthy):
+    """True/False if rhs is known truthy / nil-or-false, else None.
+
+    Only nil and false are falsy in Ruby. A string, number, symbol,
+    regex, hash or array literal is truthy; a bare variable copies
+    its known truthiness. Anything else (a call, an expression) is
+    unknown.
+    """
+    s = rhs.strip()
+    while s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    if s in ("nil", "false"):
+        return False
+    if s == "true":
+        return True
+    if s and (s[0] in "\"'`%[{/" or s[0] == ":"
+            or s[0].isdigit()
+            or (s[0] in "+-" and len(s) > 1 and s[1].isdigit())):
+        return True
+    if re.fullmatch(r"[@$]{0,2}[A-Za-z_]\w*", s):
+        return truthy.get(s)
+    return None
 
 
 def _copy_assign(code, lang):
@@ -1187,8 +1607,12 @@ def _copy_assign(code, lang):
     stmts = _rb_statements(code) if lang == "rb" else [code]
     for stmt in stmts:
         for pat in ASSIGN_PATTERNS[lang]:
-            if "{" in pat:
-                continue
+            if lang == "js" and "{" in pat:
+                continue  # JS destructuring: group(1) is a name list,
+                # not a single variable. The Ruby sigil pattern
+                # ([@$]{1,2}...) only has a `{1,2}` quantifier, so it
+                # must NOT be skipped: `@q = q` copies into @q, and
+                # skipping it would match the bare `q` inside `@q`.
             m = _assign_match(stmt, pat, lang)
             if not m:
                 continue
@@ -1243,6 +1667,15 @@ def find_tainted_vars(lines, lang, returners=None, seeds=None):
                         continue
                     tainted[lhs] = desc
                 break
+        if lang == "rs":
+            # stdin reads into an existing buffer (`read_line(&mut x)`)
+            # taint the buffer, not an assignment result (issue #43).
+            m = re.search(
+                r"(?:stdin\s*\(\s*\)|(?<![A-Za-z0-9_.])stdin)\s*\.\s*"
+                r"read_(?:line|to_string)\s*\(\s*&mut\s+([A-Za-z_]\w*)",
+                code)
+            if m:
+                tainted.setdefault(m.group(1), m.group(0).strip()[:60])
     changed = True
     while changed:
         changed = False
@@ -1252,6 +1685,19 @@ def find_tainted_vars(lines, lang, returners=None, seeds=None):
             if copy and copy[1] in tainted and copy[0] not in tainted:
                 tainted[copy[0]] = tainted[copy[1]]
                 changed = True
+            if lang == "rs":
+                # taint flows through format!/concat builds of a tainted
+                # value (issue #43): `let u = format!("...{}", x)`.
+                for pat in ASSIGN_PATTERNS["rs"]:
+                    m = _assign_match(code, pat, "rs")
+                    if not m:
+                        continue
+                    lhs, rhs = m.group(1), m.group(2)
+                    src_var = _rs_format_taint(rhs, tainted)
+                    if src_var and lhs not in tainted:
+                        tainted[lhs] = tainted[src_var]
+                        changed = True
+                    break
     return tainted
 
 
@@ -1261,16 +1707,23 @@ _FUNC_DECL = {
     "js": re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*"
                      r"([A-Za-z_$][\w$]*)\s*\("),
     "go": re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\("),
+    "rs": re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+"
+                     r"([A-Za-z_]\w*)\s*\("),
 }
 _FUNC_HEAD = {
     "py": r"\bdef\s+",
     "js": r"\bfunction\s*\*?\s*",
     "go": r"\bfunc\s+(?:\([^)]*\)\s*)?",
+    "rs": r"\bfn\s+",
 }
 _PARAM_NAME = {
     "py": r"\s*\*{0,2}([A-Za-z_]\w*)",
     "js": r"\s*(?:\.\.\.)?([A-Za-z_$][\w$]*)",
     "go": r"\s*([A-Za-z_]\w*)",
+    # Rust: plain `name: Type`, or a destructured extractor parameter
+    # `Query(params): Query<Params>` — the inner name is the parameter.
+    "rs": r"\s*(?:(?:web::)?(?:Query|Json|Form|Path)\s*\(\s*(?:mut\s+)?"
+          r"([A-Za-z_]\w*)\s*\)|(?:mut\s+)?([A-Za-z_]\w*)\s*:)",
 }
 _STR_LIT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`')
 
@@ -1293,7 +1746,10 @@ def _function_spans(lines, lang):
         if args and args.strip():
             for part in _split_top_level_args(args):
                 pm = re.match(_PARAM_NAME[lang], part)
-                params.append(pm.group(1) if pm else None)
+                # the Rust pattern has two groups (destructured extractor
+                # vs plain `name: Type`); take whichever matched.
+                params.append(next((g for g in pm.groups() if g), None)
+                              if pm else None)
         if lang == "py":
             end = i
             for j in range(i + 1, len(lines)):
@@ -1377,6 +1833,22 @@ def _interproc_facts(lines, lang):
     if not funcs:
         return [], returners
     seeded = {}  # (function index, param index) -> source
+    if lang == "rs":
+        # Framework-registered handlers have no call sites, so their
+        # extractor parameters (axum Query/Json/Form/Path, actix-web
+        # web::Query/...) are never seeded by the call-site walk —
+        # seed them directly (issue #43).
+        for fi, (name, start, _end, params) in enumerate(funcs):
+            decl_args = call_args(lines[start], _FUNC_HEAD["rs"]
+                                  + re.escape(name))
+            if not decl_args:
+                continue
+            for k, part in enumerate(_split_top_level_args(decl_args)):
+                if k >= len(params) or not params[k]:
+                    continue
+                hit = _rs_extractor_param(part)
+                if hit:
+                    seeded[(fi, k)] = "%s extractor parameter" % hit[0]
     for _ in range(len(funcs) + 1):
         flat = {funcs[fi][3][k]: desc for (fi, k), desc in seeded.items()}
         tainted = find_tainted_vars(lines, lang, returners, flat)
@@ -1454,11 +1926,29 @@ def _taint_step(tainted, origin, line, lang, clear=True, indent=None,
         tainted[copy[0]] = tainted[copy[1]]
         origin[copy[0]] = ind
         return
+    if lang == "rs":
+        # taint flows through a format!/concat build of a tainted value
+        # (issue #43): `let u = format!("...{}", x)`.
+        for pat in ASSIGN_PATTERNS["rs"]:
+            m = _assign_match(code, pat, "rs")
+            if not m:
+                continue
+            lhs, rhs = m.group(1), m.group(2)
+            src_var = _rs_format_taint(rhs, tainted)
+            if src_var:
+                tainted[lhs] = tainted[src_var]
+                origin[lhs] = ind
+                return
+            break
     if not clear:
         return
     for pat in ASSIGN_PATTERNS[lang]:
         m = _assign_match(code, pat, lang)
-        if not m or "{" in pat:
+        if not m or (lang == "js" and "{" in pat):
+            # JS destructuring only: group(1) is a name list, not a
+            # single variable. The Ruby sigil pattern's `{1,2}`
+            # quantifier must not trigger this skip — it would match
+            # the bare `q` inside `@q` and clear the wrong variable.
             continue
         lhs, rhs = m.group(1), m.group(2)
         if re.match(r"[@$]{0,2}[A-Za-z_$\w]*\s*[=!<>]=\s*", code[m.start():]):
@@ -1573,6 +2063,13 @@ def _flow_in(args, tainted, lang):
     """
     if args is None:
         return None, None
+    if lang == "rs":
+        # A tainted name that merely appears inside a string literal
+        # (a column named like the variable, `format!("... id ...")`)
+        # is inert text, not a variable reference. Blank literal
+        # contents first; `format!` `{...}` interpolations are live
+        # code and are kept by _rs_strip_strings.
+        args = _rs_strip_strings(args)
     var = tainted_in_call(args, tainted)
     if var:
         return var, tainted[var]
@@ -1583,15 +2080,59 @@ def _flow_in(args, tainted, lang):
     return None, None
 
 
-def call_args(line, func_pat):
-    """Extract the argument text of the first func_pat( ... ) call on a line.
+def _py_comment_at(line):
+    """Index where a `#` comment starts on a Python line, or None.
 
-    Handles one level of nested parens. Returns None if no call found.
+    The `#` must lie outside a string literal: a `#` inside quotes
+    (``"#tag"``, ``f"{x}#y"``) is text, not a comment. No other
+    language is handled here — `_in_string` already treats `//`
+    comments as non-code for js/go/php/cs/rs.
     """
-    m = re.search(func_pat + r"\s*\(", line)
-    if not m:
-        return None
-    i = m.end()
+    in_str = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in "\"'`":
+            in_str = ch
+        elif ch == "#":
+            return i
+        i += 1
+    return None
+
+
+def _call_args_at(line, func_pat, pos=0, lang=None):
+    """Argument text of the first func_pat( ... ) call at or after pos.
+
+    Returns (args, next_pos), where next_pos is the index just past
+    the call's closing paren, or (None, None) if no call is found.
+    Handles nested parens and skips quoted strings, so a `)` inside a
+    string literal does not end the call. An unterminated call returns
+    the rest of the line with next_pos at its end, as call_args did.
+
+    A match that starts inside a string literal or a comment is not
+    a call at all — sink-shaped text that does not run (``# os.system(b)``,
+    ``x = "os.system(b)"``) must not be reported (issue #386). When
+    `lang` is given, `_in_string` also treats `//` comments as
+    non-code for js/go/php/cs/rs, and a `#` comment ends the code
+    for py; without it only string literals are skipped.
+    """
+    comment_at = _py_comment_at(line) if lang == "py" else None
+    for m in re.finditer(func_pat + r"\s*\(", line[pos:]):
+        start = pos + m.start()
+        if comment_at is not None and start >= comment_at:
+            return None, None
+        if _in_string(line, start, lang):
+            continue
+        break
+    else:
+        return None, None
+    i = pos + m.end()
     depth = 1
     start = i
     in_str = None
@@ -1610,9 +2151,50 @@ def call_args(line, func_pat):
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return line[start:i]
+                return line[start:i], i + 1
         i += 1
-    return line[start:]  # unterminated; return what we have
+    return line[start:], len(line)  # unterminated; return what we have
+
+
+def call_args(line, func_pat, lang=None):
+    """Extract the argument text of the first func_pat( ... ) call on a line.
+
+    Handles one level of nested parens. Returns None if no call found.
+    """
+    args, _ = _call_args_at(line, func_pat, lang=lang)
+    return args
+
+
+def call_args_all(line, func_pat, lang=None):
+    """Extract the argument text of every func_pat( ... ) call on a line.
+
+    Same paren/string handling as call_args, applied to each call in
+    turn (issue #386): a second sink on the same line, e.g.
+    ``os.system(a); os.system(b)``, must be reported too. Returns []
+    when the line holds no call; an unterminated call ends the scan.
+
+    A call nested inside another call's arguments is reported too:
+    ``os.popen(shlex.quote(os.popen(cmd).read()))`` hides the inner
+    sink from a scan that only advances past the outer call — the
+    outer call is sanitised away, so without the nested scan the
+    inner sink is missed entirely. Nested calls are found by
+    rescanning each call's argument text; matches inside strings
+    and comments stay excluded, so quoted sink-shaped text is not
+    mistaken for a call.
+    """
+    out = []
+    pos = 0
+    while True:
+        args, nxt = _call_args_at(line, func_pat, pos, lang=lang)
+        if args is None:
+            return out
+        out.append(args)
+        # Nested sink calls inside this call's arguments.
+        out.extend(call_args_all(args, func_pat, lang=lang))
+        if nxt >= len(line):
+            return out
+        pos = nxt
+    return out
 
 
 def _first_arg(args):
@@ -1717,15 +2299,65 @@ def _formatted_sites(lines, lang):
             rf"(\$[A-Za-z_]\w*)\s*{eq}\s*{qstr}\s*\.\s*(?![\s'\"])",
             rf"(\$[A-Za-z_]\w*)\s*{eq}\s*\$[A-Za-z_]\w*(?:->\w+|\[\s*['\"]?\w+['\"]?\s*\])*\s*\.\s*['\"]",
         ],
-        # Ruby: double-quoted / backtick string with #{...} interpolation.
-        "rb": [r"([A-Za-z_]\w*)\s*=\s*(?:\"[^\"]*#\{|`[^`]*#\{)"],
+        # C#: $"..." interpolation, string.Format(...), and "..." + var
+        # concatenation. `var`/`string` prefixes are skipped by the
+        # search, which lands on the variable name.
+        "cs": [
+            rf"([A-Za-z_]\w*)\s*{eq}\s*\$\"[^\"]*\{{",
+            rf"([A-Za-z_]\w*)\s*{eq}\s*(?:string|String)\.Format\s*\(",
+            rf"([A-Za-z_]\w*)\s*{eq}\s*(?:{dq})\s*\+\s*(?![\s\"])",
+            rf"([A-Za-z_]\w*)\s*{eq}\s*[A-Za-z_][\w.\[\]()]*\s*\+\s*\"",
+        ],
+        # Rust: format!(...) and string concat with + (String + &str).
+        # Also "<lit>".to_string() / String::from("<lit>") + &var, where
+        # the owned literal hides the concat from the plain patterns.
+        "rs": [
+            rf"([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*format!\s*\(",
+            rf"([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:{dq}|`[^`]*`)\s*\+\s*(?![\s\"`])",
+            rf"([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*[A-Za-z_][\w.\[\]()]*\s*\+\s*[\"`]",
+            rf"([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:{dq}\s*\.\s*(?:to_string|to_owned)\s*\(\s*\)|String::from\s*\(\s*{dq}\s*\))\s*\+\s*(?![\s\"`])",
+        ],
     }
+    if lang == "rb":
+        # Ruby: any interpolating string form — "...", `...`, %Q, %x,
+        # bare %() — with live #{...}. A line regex cannot see paired
+        # %Q delimiters (braces nest), so reuse _rb_interp_present,
+        # which already knows %Q (and stays silent for %q, %w, %i).
+        # Statements are split from the joined text, so a %Q literal
+        # spanning lines — or holding a `;` — stays one statement.
+        # `=>` and `==` are not assignments, and a hash literal's
+        # values are bound parameters at a where() sink, not SQL text.
+        sites = []
+        text = _rb_code_text("\n".join(lines))
+        line_starts = [0]
+        for i, ch in enumerate(text):
+            if ch == "\n":
+                line_starts.append(i + 1)
+        spans = _rb_string_spans(text)
+        for off, stmt in _rb_statement_spans(text):
+            m = _rb_assign_match(stmt, spans, off)
+            if not m:
+                continue
+            var, op, rhs = m
+            if op != "=" or _rb_hash_literal(rhs):
+                continue
+            if _rb_interp_present(rhs):
+                ln = 1
+                while ln < len(line_starts) and line_starts[ln] <= off:
+                    ln += 1
+                sites.append((var, ln - 1))
+        return sites
     sites = []
     lang_pats = pats.get(lang)
     if not lang_pats:
         return sites
     for idx, line in enumerate(lines):
         code = _code_line(line, lang)
+        if lang == "rs" and re.search(r"(?<![=!<>])=\s*$", code) \
+                and idx + 1 < len(lines):
+            # rustfmt puts the format! on the next line (`let q =\n
+            # format!(...)`); join it so the site is still found.
+            code = code + " " + _code_line(lines[idx + 1], lang).strip()
         for pat in lang_pats:
             m = re.search(pat, code)
             if m:
@@ -1811,8 +2443,15 @@ class Ctx:
         self._asof_state = {}
         self._asof_origin = {}
         self._seed_saved = {}    # scoped-seed index -> prior taint (or None)
-        self._fmt_asof_line = 0  # lines replayed into _fmt_asof_state
+        self._fmt_asof_line = 0  # lines replayed into _fmt_asof_state (rs)
         self._fmt_asof_state = set()
+        self._fmt_stmts = None  # [(lineno, indent, col, off, stmt)] (rb)
+        self._fmt_spans = None  # string spans of the joined code text
+        self._fmt_idx = 0       # statements replayed so far (rb)
+        self._fmt_pos = (0, 0)  # sink position state is current for (rb)
+        self._fmt_state = set()
+        self._fmt_hash_state = {}  # var -> indent of its hash assignment
+        self._fmt_truthy = {}   # var -> True/False (nil/false is False)
         self._loop_tail_cache = {}  # loop head -> whole-body back-edge taint
         self._rb_code_lines = None  # comment-stripped lines, built once
 
@@ -1822,49 +2461,165 @@ class Ctx:
         return {name for name, start, end in self._fmt_scoped
                 if start <= idx <= end}
 
-    def formatted_asof(self, lineno):
-        """Formatted (interpolated-string) vars as of a sink line.
+    def _fmt_statements(self):
+        """[(lineno, indent, col, off, stmt)] for the file, built once.
+
+        Statements are split from the comment-stripped whole text
+        (`_rb_code_text`), so a multi-line `%Q` assignment stays one
+        statement and each statement knows where it starts — the
+        incremental replay below can stop at a sink position. `indent`
+        is the leading whitespace of the statement's physical line:
+        a hash assignment nested inside an if/else may not run, so the
+        replay records how deep it sits.
+        """
+        if self._fmt_stmts is None:
+            code_text = _rb_code_text("\n".join(self.lines))
+            self._fmt_spans = _rb_string_spans(code_text)
+            line_starts = [0]
+            for i, ch in enumerate(code_text):
+                if ch == "\n":
+                    line_starts.append(i + 1)
+            stmts, ln = [], 1
+            for off, stmt in _rb_statement_spans(code_text):
+                while ln < len(line_starts) and line_starts[ln] <= off:
+                    ln += 1
+                start = line_starts[ln - 1]
+                line_indent = _indent(code_text[start:line_starts[ln]]
+                                      if ln < len(line_starts)
+                                      else code_text[start:])
+                stmts.append((ln, line_indent,
+                              off - line_starts[ln - 1], off, stmt))
+            self._fmt_stmts = stmts
+        return self._fmt_stmts
+
+    def _ruby_state_asof(self, lineno, col=None):
+        """(formatted, {var: indent}) Ruby vars as of a sink position.
 
         `find_formatted_vars` is file-wide, so a variable interpolated
         later in the file — or reassigned to a constant before the sink
         — would wrongly flag an earlier or cleaned `where(q)`. Replay
-        assignments in order instead: an interpolated-string assignment
-        adds the name, a plain `=` reassignment to a non-interpolated
-        value removes it, and `||=`/`&&=` leave it alone (conditional).
-        Other languages return the file-wide set here; their SQLi
-        rules use formatted_at() (function-scoped) instead.
+        assignments in order instead. A plain `=` assignment to an
+        interpolated string adds the name; a plain `=` to anything
+        else removes it (and the hash mark). `||=`/`&&=` assign only
+        when Ruby's truthiness says so — `nil`/`false` lets `||=`
+        assign, a truthy value lets `&&=` assign — so the replay
+        tracks each variable's known truthiness and treats an
+        unknown prior value conservatively (an interpolated RHS is
+        assumed to assign; a clean RHS is assumed not to). A hash
+        literal assignment records the name with its indent and does
+        NOT clear the formatted flag: a hash assignment nested inside
+        an if may not run, so the sink decides the exemption from the
+        recorded indent (only a hash at or above the sink's indent
+        exempts). A statement counts only when it starts before
+        the sink (lineno, col); with col=None the whole sink line
+        counts. Incremental like taint_asof (#228): only statements
+        since the last call are replayed, restarting when a caller
+        moves backwards. Other languages keep the file-wide set.
         """
         if self.lang != "rb":
-            return set(self.formatted)
-        # Incremental like taint_asof: replay only the lines since the
-        # last call, restarting when a caller moves backwards. Rules
-        # scan lines in order, so a sink usually adds a few lines.
-        if lineno < self._fmt_asof_line:
-            self._fmt_asof_line = 0
-            self._fmt_asof_state = set()
-        state = self._fmt_asof_state
-        while self._fmt_asof_line < lineno \
-                and self._fmt_asof_line < len(self.lines):
-            code = _code_line(self.lines[self._fmt_asof_line], "rb")
-            for stmt in _rb_statements(code):
-                m = re.search(
-                    r"([A-Za-z_]\w*)\s*(\|\|=|&&=|=)\s*(.+)", stmt)
-                if not m:
-                    continue
-                var, op, rhs = m.group(1), m.group(2), m.group(3)
-                if _rb_interp_present(rhs) and ('"' in rhs or "`" in rhs):
-                    state.add(var)
-                elif op == "=":
-                    state.discard(var)
-            self._fmt_asof_line += 1
-        return set(state)
+            return set(self.formatted), {}
+        limit = (lineno, col if col is not None else float("inf"))
+        if limit < self._fmt_pos:
+            self._fmt_idx = 0
+            self._fmt_state = set()
+            self._fmt_hash_state = {}
+            self._fmt_truthy = {}
+        stmts = self._fmt_statements()
+        spans = self._fmt_spans
+        while self._fmt_idx < len(stmts):
+            slineno, sindent, scol, soff, stmt = stmts[self._fmt_idx]
+            if (slineno, scol) >= limit:
+                break
+            m = _rb_assign_match(stmt, spans, soff)
+            if m:
+                var, op, rhs = m
+                truthy = self._fmt_truthy.get(var)
+                if op == "=":
+                    assigns = True
+                elif op == "||=":
+                    assigns = True if truthy is False \
+                        else False if truthy is True else None
+                else:  # "&&="
+                    assigns = True if truthy is True \
+                        else False if truthy is False else None
+                if assigns is not False:
+                    if _rb_hash_literal(rhs):
+                        if assigns is True:
+                            self._fmt_hash_state[var] = sindent
+                            self._fmt_truthy[var] = True
+                    elif _rb_interp_present(rhs):
+                        if assigns is True or assigns is None:
+                            self._fmt_state.add(var)
+                            self._fmt_hash_state.pop(var, None)
+                            self._fmt_truthy[var] = True
+                    elif assigns is True:
+                        self._fmt_state.discard(var)
+                        self._fmt_hash_state.pop(var, None)
+                        t = _rb_truthiness(rhs, self._fmt_truthy)
+                        if t is None:
+                            self._fmt_truthy.pop(var, None)
+                        else:
+                            self._fmt_truthy[var] = t
+            self._fmt_idx += 1
+        self._fmt_pos = limit
+        return set(self._fmt_state), dict(self._fmt_hash_state)
+
+    def formatted_asof(self, lineno, col=None):
+        """Formatted (interpolated-string) vars as of a sink line."""
+        if self.lang == "rb":
+            return self._ruby_state_asof(lineno, col)[0]
+        if self.lang == "rs":
+            # Same replay for Rust: a format!/concat assignment adds the
+            # name, a plain `=` reassignment to a non-built value removes
+            # it (a var reassigned to a constant before the sink is no
+            # longer a built query), and a copy of a formatted var keeps
+            # it. `+=` never matches the assignment patterns, so it
+            # leaves the state alone.
+            if lineno < self._fmt_asof_line:
+                self._fmt_asof_line = 0
+                self._fmt_asof_state = set()
+            state = self._fmt_asof_state
+            while self._fmt_asof_line < lineno \
+                    and self._fmt_asof_line < len(self.lines):
+                idx = self._fmt_asof_line
+                code = _code_line(self.lines[idx], "rs")
+                if re.search(r"(?<![=!<>])=\s*$", code) \
+                        and idx + 1 < len(self.lines):
+                    code = code + " " + _code_line(
+                        self.lines[idx + 1], "rs").strip()
+                for pat in ASSIGN_PATTERNS["rs"]:
+                    m = _assign_match(code, pat, "rs")
+                    if not m:
+                        continue
+                    var, rhs = m.group(1), m.group(2)
+                    rhs_clean = rhs.strip().rstrip(";").strip()
+                    if _rs_rhs_built(rhs):
+                        state.add(var)
+                    elif re.fullmatch(r"[A-Za-z_]\w*", rhs_clean):
+                        if rhs_clean in state:
+                            state.add(var)
+                        else:
+                            state.discard(var)
+                    else:
+                        state.discard(var)
+                    break
+                self._fmt_asof_line += 1
+            return set(state)
+        return set(self.formatted)
+
+    def hash_vars_asof(self, lineno, col=None):
+        """{var: indent} of hash-literal assignments (Ruby)."""
+        if self.lang != "rb":
+            return {}
+        return self._ruby_state_asof(lineno, col)[1]
+
 
     def hit(self, rule_id, severity, title, lineno, why, fix, taint=None,
-            cwe=None):
+            cwe=None, call=None):
         trace = self._taint_trace(taint, lineno) if taint else None
         return Finding(rule_id, severity, title, self.path, lineno,
                        snippet_of(self.lines, lineno), why, fix, taint,
-                       cwe=cwe, trace=trace)
+                       cwe=cwe, trace=trace, call=call)
 
     def _assignment_line(self, var, before):
         """Last line < `before` (1-based) that assigns to `var`, or None."""
@@ -2016,7 +2771,7 @@ def regex_rule(ctx, rule_id, severity, title, patterns, why, fix,
 # Lines that are clearly test/example placeholders, not real secrets.
 PLACEHOLDER_RE = re.compile(
     r"(?i)(your[_-]?|test[_-]?|example[_-]?|sample[_-]?|xxx+|changeme|"
-    r"placeholder|dummy|fake|<[^>]+>|\{[^}]*\}|\$\{|\bpassword123\b|"
+    r"placeholder|dummy|fake|redacted|<[^>]+>|\{[^}]*\}|\$\{|\bpassword123\b|"
     r"\b123456\b|\bqwerty\b)")
 
 
@@ -2027,6 +2782,38 @@ def _secret_value_ok(value):
     if len(set(v)) < 4:          # "aaaaaaa", "xxxxxxxx"
         return False
     return True
+
+
+# Ruby reads of an environment variable name: ENV["NAME"], ENV.fetch("NAME".
+# Only the variable name is removed before matching, so a hardcoded
+# fallback on the same line (ENV["K"] || "secret", ENV.fetch("K", "secret"))
+# is still checked.
+_RB_ENV_NAME = re.compile(
+    r"\bENV\s*\[\s*['\"][^'\"]*['\"]\s*\]|\bENV\.fetch\(\s*['\"][^'\"]*['\"]")
+
+
+def _rb_without_env_names(line):
+    return _RB_ENV_NAME.sub("ENV", line)
+
+
+def _rb_secret_value_ok(pattern, line):
+    """For a Ruby line, judge the value the pattern captured (its last
+    group), not whatever quoted text ends the line, so a placeholder
+    followed by a comment or a comma is still recognised."""
+    m = re.search(pattern, _rb_without_env_names(line))
+    return m is None or _secret_value_ok(m.group(m.lastindex))
+
+
+# Ruby secret assignments: `key = "..."`, `KEY = "..."`, `key ||= "..."`,
+# `key: "..."`, `:key => "..."`, `"key" => "..."` and `config[:key] = "..."`.
+_RB_SEC001 = (
+    r"(?i)(?<![A-Za-z0-9])(api[_-]?key|apikey|api[_-]?secret|auth[_-]?token|"  # loophalt: skip=SEC005
+    r"access[_-]?token|secret[_-]?key|client[_-]?secret)['\"]?\]?\s*"
+    r"(?:=>|\|\|=|=|:)\s*['\"]([^'\"\s]{12,})['\"]")
+
+_RB_SEC002 = (
+    r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])['\"]?\]?\s*"  # loophalt: skip=SEC005
+    r"(?:=>|\|\|=|=|:)\s*['\"]([^'\"\s]{4,})['\"]")
 
 
 # ---------------------------------------------------------------------------
@@ -2048,12 +2835,24 @@ def rule_SEC001(ctx):
         "php": [r"(?i)(?<![A-Za-z0-9])(api[_-]?key|apikey|api[_-]?secret|auth[_-]?token|"  # loophalt: skip=SEC005
                 r"access[_-]?token|secret[_-]?key|client[_-]?secret)\s*=>?\s*"
                 r"['\"]([^'\"\s]{12,})['\"]"],
+        "cs": [r"(?i)(?<![A-Za-z0-9])(api[_-]?key|apikey|api[_-]?secret|auth[_-]?token|"  # loophalt: skip=SEC005
+               r"access[_-]?token|secret[_-]?key|client[_-]?secret)\s*[:=]\s*"
+               r"\"([^\"]{12,})\""],
+        "rs": [r"(?i)(?<![A-Za-z0-9])(api[_-]?key|apikey|api[_-]?secret|auth[_-]?token|"  # loophalt: skip=SEC005
+               r"access[_-]?token|secret[_-]?key|client[_-]?secret)\s*(?::[^=]+)?=\s*"
+               r"\"([^\"]{12,})\""],
+        "rb": [_RB_SEC001],
     }
 
     def exclude(line):
-        if re.search(r"(?i)(process\.env|os\.environ|getenv|getenv\s*\()", line):
+        if ctx.lang == "rb":
+            return not _rb_secret_value_ok(_RB_SEC001, line)
+        if re.search(r"(?i)(process\.env|os\.environ|getenv)", line):
             return True
-        m = re.search(r"['\"]([^'\"]+)['\"]\s*$", line)
+        # the secret value is the last quoted string on the line; a
+        # trailing `;` (Rust) must not hide it from the placeholder
+        # check.
+        m = re.search(r"['\"]([^'\"]+)['\"]\s*;?\s*$", line)
         return m is not None and not _secret_value_ok(m.group(1))
 
     return regex_rule(
@@ -2073,9 +2872,14 @@ def rule_SEC002(ctx):
         "py": [r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])\s*=\s*['\"]([^'\"\s]{4,})['\"]"],
         "go": [r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])\s*[:=]\s*\"([^\"]{4,})\""],
         "php": [r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])\s*=>?\s*['\"]([^'\"\s]{4,})['\"]"],
+        "cs": [r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])\s*[:=]\s*\"([^\"]{4,})\""],
+        "rs": [r"(?i)(?<![A-Za-z0-9])(passw(or)?d|passwd|pwd)(?![A-Za-z])\s*(?::[^=]+)?=\s*\"([^\"]{4,})\""],
+        "rb": [_RB_SEC002],
     }
 
     def exclude(line):
+        if ctx.lang == "rb":
+            return not _rb_secret_value_ok(_RB_SEC002, line)
         if re.search(r"(?i)(process\.env|os\.environ|getenv|getpass|prompt\s*\()", line):
             return True
         m = re.search(r"['\"]([^'\"]+)['\"]", line)
@@ -2093,7 +2897,7 @@ def rule_SEC002(ctx):
 def rule_SEC003(ctx):
     """Private key material committed to source."""
     pats = {lang: [r"-----BEGIN (?:RSA )?PRIVATE KEY-----"]
-            for lang in ("js", "py", "go", "php")}
+            for lang in ("js", "py", "go", "php", "cs", "rs", "rb")}
     return regex_rule(
         ctx, "SEC003", "critical", "Private key in source code", pats,
         "A committed private key is a fully compromised identity. Cloning "
@@ -2106,7 +2910,7 @@ def rule_SEC003(ctx):
 def rule_SEC004(ctx):
     """AWS access key ID."""
     pats = {lang: [r"\bAKIA[0-9A-Z]{16}\b"]
-            for lang in ("js", "py", "go", "php")}
+            for lang in ("js", "py", "go", "php", "cs", "rs", "rb")}
     return regex_rule(
         ctx, "SEC004", "high", "Hardcoded AWS access key ID", pats,
         "AWS keys in code get harvested by scanners within minutes of a "
@@ -2124,6 +2928,9 @@ def rule_SEC005(ctx):
         "py": re.compile(r"['\"]([^'\"\s]{20,})['\"]"),
         "go": re.compile(r"\"([^\"]{20,})\""),
         "php": re.compile(r"['\"]([^'\"\s]{20,})['\"]"),
+        "cs": re.compile(r"\"([^\"]{20,})\""),
+        "rs": re.compile(r"\"([^\"]{20,})\""),
+        "rb": re.compile(r"['\"]([^'\"\s]{20,})['\"]"),
     }
     # don't double-report lines already caught by SEC001/SEC002
     findings = []
@@ -2133,6 +2940,8 @@ def rule_SEC005(ctx):
             continue
         if re.search(r"(?i)(process\.env|os\.environ|getenv|getpass)", line):
             continue
+        if ctx.lang == "rb":
+            line = _rb_without_env_names(line)
         m = lit.search(line)
         if not m:
             continue
@@ -2164,24 +2973,28 @@ SQLI_FIX = ("Use parameterized queries / prepared statements with bound "
 def _sqli_js(ctx):
     out = []
     for i, line in enumerate(ctx.lines, 1):
-        args = call_args(line, r"\.(query|execute)")
-        if args is None:
+        # A sink call may wrap across lines (Prettier style), so collect
+        # each call's full argument list with _iter_call_args instead of
+        # matching line-by-line (issue #262). The guard keeps lines with
+        # no sink from paying for joining the rest of the file.
+        if not re.search(r"\.(query|execute)\s*\(", line):
             continue
-        first = _first_arg(args).strip()
-        taint_var, taint_src = ctx.flow(args, i)
-        if ("${" in first
-                or re.search(r"['\"`]\s*\+\s*|\+\s*['\"`]", first)
-                or first in ctx.formatted_at(i)):
-            out.append(ctx.hit("SQLI001", "high",
-                               "SQL injection via string building (JS/TS)", i,
-                               SQLI_WHY, SQLI_FIX,
-                               taint=_taint_note(taint_var, taint_src,
-                                                 "query")))
-        elif taint_var and "?" not in first and "$1" not in first:
-            out.append(ctx.hit(
-                "SQLI001", "high", "Tainted input into SQL query (JS/TS)", i,
-                SQLI_WHY, SQLI_FIX,
-                taint=_taint_note(taint_var, taint_src, "query")))
+        for args in _iter_call_args(ctx.lines, i, r"\.(query|execute)"):
+            first = _first_arg(args).strip()
+            taint_var, taint_src = ctx.flow(args, i)
+            if ("${" in first
+                    or re.search(r"['\"`]\s*\+\s*|\+\s*['\"`]", first)
+                    or first in ctx.formatted_at(i)):
+                out.append(ctx.hit("SQLI001", "high",
+                                   "SQL injection via string building (JS/TS)", i,
+                                   SQLI_WHY, SQLI_FIX,
+                                   taint=_taint_note(taint_var, taint_src,
+                                                     "query")))
+            elif taint_var and "?" not in first and "$1" not in first:
+                out.append(ctx.hit(
+                    "SQLI001", "high", "Tainted input into SQL query (JS/TS)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, "query")))
     return out
 
 
@@ -2439,7 +3252,19 @@ def _rb_interp_flow(ctx, text, lineno):
     parts.append(text[pos:])
     text = "".join(parts)
     for expr in re.findall(r"#\{([^}]*)\}", text):
-        var, src = ctx.flow(expr, lineno)
+        # Mask string literals inside the expression: "#{ 'params' }"
+        # interpolates a constant word, not the params source.
+        var, src = ctx.flow(_rb_mask_string_contents(expr), lineno)
+        if var or src:
+            return var, src
+    # Shorthand interpolation: "#@path", "#@@count", "#$home" inside
+    # a double-quoted (or %Q / backtick) string interpolate the
+    # variable directly, with no #{...} wrapper. Only interpolating
+    # spans survive the blanking above, so '#@...' in a single-quoted
+    # literal or a comment never reaches here.
+    for m in re.finditer(r"(?<!\\)#(@@?[A-Za-z_]\w*|\$[A-Za-z_]\w*)",
+                         text):
+        var, src = ctx.flow(m.group(1), lineno)
         if var or src:
             return var, src
     return None, None
@@ -2452,11 +3277,23 @@ def _sqli_rb(ctx):
         seen = set()
         for _m, args in _rb_call_args(
                 ctx, i, r"(?:\.(where|find_by_sql)|(?<![\w.])(where|find_by_sql))\b"):
-            if args in seen:
+            if (_m.start(), args) in seen:
                 continue  # same call found twice (paren + command-style)
-            seen.add(args)
+            seen.add((_m.start(), args))
             first = _first_arg(args).strip()
             taint_var, taint_src = ctx.flow(args, i)
+            # State as of the sink call itself: statements after it on
+            # the same line must not leak in (a later %Q assignment
+            # cannot taint this call, a later clean reassignment
+            # cannot hide it). A variable holding a hash literal is
+            # a bound condition, not SQL text, in either branch — but
+            # only when the hash assignment sits at or above this
+            # sink's indent: a hash assigned inside an if may not
+            # have run, so the variable may still hold a string.
+            formatted, hash_vars = ctx._ruby_state_asof(i, _m.start())
+            sink_indent = _indent(line)
+            hash_held = lambda v: v is not None and v in hash_vars \
+                and hash_vars[v] <= sink_indent
             if _rb_interp_present(first):
                 # "name = '#{name}'" / "id = #{params[:id]}": interpolation
                 # builds SQL from code — the variable may be user input.
@@ -2470,14 +3307,15 @@ def _sqli_rb(ctx):
                                    taint=_taint_note(
                                        *_rb_interp_flow(ctx, first, i),
                                        "where")))
-            elif first in ctx.formatted_asof(i):
+            elif first in formatted and not hash_held(first):
                 out.append(ctx.hit("SQLI005", "high",
                                    "SQL injection via interpolated string (Ruby)",
                                    i, SQLI_WHY, SQLI_FIX,
                                    taint=_taint_note(taint_var, taint_src,
                                                      "where")))
             elif (taint_var or taint_src) and "?" not in args \
-                    and not _rb_hash_condition(args):
+                    and not _rb_hash_condition(args) \
+                    and not hash_held(taint_var):
                 # hash conditions (where(name: x)) are parameterized and
                 # safe; a bare tainted variable — or a direct source such
                 # as params[:query] with no variable — as the query is not.
@@ -2485,6 +3323,134 @@ def _sqli_rb(ctx):
                     "SQLI005", "high", "Tainted input into SQL query (Ruby)", i,
                     SQLI_WHY, SQLI_FIX,
                     taint=_taint_note(taint_var, taint_src, "where")))
+    return out
+
+
+def _cs_interp_present(text):
+    """True when text holds a live C# `$"..."` interpolation."""
+    return re.search(r'\$@?"[^"]*\{(?!\{)', text) is not None
+
+
+def _sqli_cs(ctx):
+    """C# SqlCommand / SqlDataAdapter / CommandText built from user input."""
+    out = []
+    for i, line in enumerate(ctx.lines, 1):
+        code = _code_line(line, "cs")
+        for name in ("SqlCommand", "SqlDataAdapter"):
+            args = call_args(code, r"new\s+" + name)
+            if args is None:
+                continue
+            first = _first_arg(args).strip()
+            taint_var, taint_src = ctx.flow(args, i)
+            dynamic = (_cs_interp_present(first)
+                       or re.search(r'"\s*\+\s*|\+\s*"', first) is not None
+                       or "String.Format(" in first
+                       or "string.Format(" in first
+                       or first in ctx.formatted_at(i))
+            if dynamic:
+                out.append(ctx.hit(
+                    "SQLI006", "high",
+                    "SQL injection via string building (C#)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, name)))
+            elif taint_var and "@" not in first:
+                # A bare tainted variable as the query text is not a
+                # parameter: only a literal with @placeholders is safe.
+                out.append(ctx.hit(
+                    "SQLI006", "high", "Tainted input into SQL query (C#)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, name)))
+        # cmd.CommandText = <query> — the query can be set after the
+        # parameterless constructor, so the assignment is a sink too.
+        m = re.search(r"\.CommandText\s*=\s*(.+?);?\s*$", code)
+        if m:
+            first = m.group(1).strip()
+            taint_var, taint_src = ctx.flow(first, i)
+            dynamic = (_cs_interp_present(first)
+                       or re.search(r'"\s*\+\s*|\+\s*"', first) is not None
+                       or "String.Format(" in first
+                       or "string.Format(" in first
+                       or first in ctx.formatted_at(i))
+            if dynamic:
+                out.append(ctx.hit(
+                    "SQLI006", "high",
+                    "SQL injection via string building (C#)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, "CommandText")))
+            elif taint_var and "@" not in first:
+                out.append(ctx.hit(
+                    "SQLI006", "high", "Tainted input into SQL query (C#)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, "CommandText")))
+    return out
+
+
+def _sqli_rs(ctx):
+    """Rust SQL injection (issue #43).
+
+    Sinks are the query/execute methods (sqlx `query`/`query_as`,
+    rusqlite `Connection::execute`, `client.query`) — a SQL string
+    built with `format!` or `+` concat, a `format!`-assigned variable,
+    or a tainted variable with no `?`/`$1` placeholder fires. A
+    parameterized call (`?` / `$1` placeholders, or a plain literal)
+    stays silent. Mirrors _sqli_go, including the literal guard: a
+    bare literal cannot carry taint, so a tainted variable name that
+    merely appears inside a literal (e.g. a column named like the
+    variable) must not flag. Taint is judged on the query argument
+    alone (a tainted bound value does not implicate a fixed query),
+    and a direct source (`query(&env::args()...)`) counts without an
+    intervening variable. A `format!` with no `{}` placeholder is a
+    fixed query, and a variable reassigned to a constant before the
+    sink is no longer a built query.
+    """
+    out = []
+    # `query_as::<_, User>(...)` (turbofish) is a sink too.
+    sink = (r"(?:\.query(?:_as)?|\.execute|sqlx::query(?:_as)?)"
+            r"(?:\s*::\s*<[^>]*>)?")
+    for i, line in enumerate(ctx.lines, 1):
+        if not re.search(sink + r"\s*\(", line):
+            continue
+        for args in _iter_call_args(ctx.lines, i, sink):
+            first = _first_arg(args).strip()
+            # Taint is judged on the query argument alone: a tainted
+            # bound value (`query(q, &[id])` with a fixed q) is not SQL
+            # injection, and a direct source needs no intervening var.
+            taint_var, taint_src = ctx.flow(first, i)
+            first_bare = first.lstrip("&").strip()
+            # content-preserving views of a formatted variable: q.as_str()
+            m_view = re.match(
+                r"^([A-Za-z_]\w*)\s*\.\s*(?:as_str|as_ref)\s*\(\s*\)$",
+                first_bare)
+            if m_view:
+                first_bare = m_view.group(1)
+            # A direct format! counts only when it interpolates or takes
+            # tainted input; `format!("...")` with no `{}` is a fixed
+            # query, not a build.
+            fmt_direct = False
+            if "format!" in first:
+                m_fmt = re.search(
+                    r'format!\s*\(\s*"([^"\\]*(?:\\.[^"\\]*)*)"', first)
+                fmt_direct = (bool(m_fmt and "{" in m_fmt.group(1))
+                              or taint_var is not None
+                              or taint_src is not None)
+            if (fmt_direct
+                    or re.search(
+                        r'"\s*\+\s*|\+\s*"|'
+                        r'\.(?:to_string|to_owned)\s*\(\s*\)\s*\+',
+                        first) is not None
+                    or first_bare in ctx.formatted_asof(i)):
+                out.append(ctx.hit("SQLI007", "high",
+                                   "SQL injection via string building (Rust)", i,
+                                   SQLI_WHY, SQLI_FIX,
+                                   taint=_taint_note(taint_var, taint_src,
+                                                     "query")))
+            elif (taint_var or taint_src) and "?" not in first \
+                    and "$1" not in first \
+                    and not is_string_literal(first):
+                out.append(ctx.hit(
+                    "SQLI007", "high", "Tainted input into SQL query (Rust)", i,
+                    SQLI_WHY, SQLI_FIX,
+                    taint=_taint_note(taint_var, taint_src, "query")))
     return out
 
 
@@ -2644,27 +3610,122 @@ def rule_CMD001(ctx):
     for i, line in enumerate(ctx.lines, 1):
         for func in (r"(?:child_process\.|cp\.)?(exec|execSync)\b",
                      r"(?:child_process\.|cp\.)?(spawn|spawnSync)\b"):
-            if not re.search(func + r"\s*\(", line):
-                continue
-            args = call_args(line, func)
-            if args is None:
-                continue
-            first = _first_arg(args).strip()
-            taint_var, taint_src = ctx.flow(args, i)
-            shell_true = re.search(r"shell\s*:\s*true", args) is not None
-            # the *command* (first arg) must be dynamic to be injectable;
-            # execFile("ls") with a literal is safe
-            dynamic = (not is_string_literal(first)
-                       or "${" in first
-                       or taint_var is not None)
-            if dynamic or (shell_true and taint_var):
-                out.append(ctx.hit(
-                    "CMD001", "critical",
-                    "Command injection via child_process (JS/TS)", i,
-                    CMD_WHY, CMD_FIX,
-                    taint=_taint_note(taint_var, taint_src, "exec")))
+            # Every call on the line, not just the first (issue #386):
+            # exec(a); exec(b) is two sinks, not one — the same
+            # all-calls loop CMD002 uses, so the JavaScript half of
+            # the issue is covered too.
+            fired = False
+            for args in call_args_all(line, func, ctx.lang):
+                first = _first_arg(args).strip()
+                taint_var, taint_src = ctx.flow(args, i)
+                shell_true = re.search(r"shell\s*:\s*true", args) is not None
+                # the *command* (first arg) must be dynamic to be injectable;
+                # execFile("ls") with a literal is safe
+                dynamic = (not is_string_literal(first)
+                           or "${" in first
+                           or taint_var is not None)
+                if dynamic or (shell_true and taint_var):
+                    out.append(ctx.hit(
+                        "CMD001", "critical",
+                        "Command injection via child_process (JS/TS)", i,
+                        CMD_WHY, CMD_FIX,
+                        taint=_taint_note(taint_var, taint_src, "exec"),
+                        call=args))
+                    fired = True
+            if fired:
                 break
     return out
+
+
+def _strip_py_shell_sanitizers(expr):
+    """Remove shlex.quote(...) calls from an expression.
+
+    shlex.quote() quotes a value so it cannot break out of its shell
+    argument, so whatever it wraps is safe for the CMD rule family
+    (issue #385) — mirroring _strip_php_shell_sanitizers() for
+    escapeshellarg()/escapeshellcmd() (issue #263). Matches only
+    outside string literals; parentheses are balanced and quoted
+    strings are skipped, so a `)` inside a string literal does not
+    end the call.
+    """
+    pat = re.compile(r"\bshlex\.quote\s*\(")
+    out = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        # Find the next match outside string literals.
+        j = i
+        in_str = None
+        m = None
+        while j < n:
+            ch = expr[j]
+            if in_str:
+                if ch == "\\":
+                    j += 1
+                elif ch == in_str:
+                    in_str = None
+            elif ch in "\"'":
+                in_str = ch
+            else:
+                m = pat.match(expr, j)
+                if m:
+                    break
+            j += 1
+        if not m:
+            out.append(expr[i:])
+            break
+        out.append(expr[i:m.start()])
+        depth = 0
+        in_str = None
+        k = m.end() - 1
+        while k < n:
+            ch = expr[k]
+            if in_str:
+                if ch == "\\":
+                    k += 1
+                elif ch == in_str:
+                    in_str = None
+            elif ch in "\"'":
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        i = k + 1
+    return "".join(out)
+
+
+def _py_args_literal_only(expr):
+    """True when an expression holds only string literals, numbers and
+    the shell=True keyword — i.e. nothing dynamic remains once the
+    shlex.quote() calls were stripped (issue #385)."""
+    code = re.sub(r'"(?:\\.|[^"\\])*"', '""', expr)
+    code = re.sub(r"'(?:\\.|[^'\\])*'", "''", code)
+    code = re.sub(r"\b\d+(?:\.\d+)?\b", "", code)
+    code = re.sub(r"\b(shell|True|False|None)\b", "", code)
+    code = re.sub(r"[\s+,=()\"']", "", code)
+    return code == ""
+
+
+def _py_var_shell_safe(ctx, var, upto):
+    """True when a Python variable's last assignment before line `upto`
+    builds its value only from string literals, numbers and
+    shlex.quote() calls — e.g.
+    cmd = "ls " + shlex.quote(user)
+    Mirrors _php_var_shell_safe() for escapeshellarg() (issue #263).
+    """
+    rhs = None
+    for line in ctx.lines[:upto - 1]:
+        m = re.match(r"\s*" + re.escape(var) + r"\s*=\s*(.+?)\s*$", line)
+        if m:
+            rhs = m.group(1)
+    if rhs is None:
+        return False
+    cleaned = _strip_py_shell_sanitizers(rhs)
+    return _py_args_literal_only(cleaned)
 
 
 def rule_CMD002(ctx):
@@ -2673,24 +3734,46 @@ def rule_CMD002(ctx):
     for i, line in enumerate(ctx.lines, 1):
         for func in (r"os\.system", r"os\.popen",
                      r"subprocess\.(call|run|Popen|check_output)"):
-            args = call_args(line, func)
-            if args is None:
-                continue
-            if "subprocess" in func and not re.search(
-                    r"shell\s*=\s*True", args):
-                continue  # list-form subprocess without shell: safe
-            asof = ctx.taint_asof(i)
-            dyn, taint_var = _cmd_dynamic(args, asof)
-            if dyn:
-                out.append(ctx.hit(
-                    "CMD002", "critical",
-                    "Command injection via shell (Python)", i,
-                    CMD_WHY,
-                    "Use subprocess.run([...]) with an argument list and "
-                    "shell=False (the default).",
-                    taint=(f"{ctx.tainted[taint_var] if taint_var in ctx.tainted else asof[taint_var]} -> {func.split('.')[-1]}"
-                           if taint_var else None)))
-                break
+            # Every call on the line, not just the first (issue #386):
+            # os.system(a); os.system(b) is two sinks, not one.
+            for args in call_args_all(line, func, ctx.lang):
+                if "subprocess" in func and not re.search(
+                        r"shell\s*=\s*True", args):
+                    continue  # list-form subprocess without shell: safe
+                # shlex.quote() sanitises what it wraps, so strip those
+                # calls before judging the arguments (issue #385),
+                # mirroring the escapeshellarg() handling in rule_CMD004
+                # (issue #263). Judge taint on the cleaned arguments so a
+                # partially sanitised command still names the tainted part.
+                clean_args = _strip_py_shell_sanitizers(args)
+                if clean_args != args and _py_args_literal_only(clean_args):
+                    continue  # fully sanitised: nothing dynamic left
+                first = _first_arg(clean_args).strip()
+                bare = re.fullmatch(r"([A-Za-z_]\w*)", first)
+                if bare and _py_var_shell_safe(ctx, bare.group(1), i):
+                    continue  # built only from literals + shlex.quote()
+                args = clean_args
+                asof = ctx.taint_asof(i)
+                dyn, taint_var = _cmd_dynamic(args, asof)
+                if dyn:
+                    if taint_var:
+                        taint = (f"{ctx.tainted[taint_var] if taint_var in ctx.tainted else asof[taint_var]}"
+                                 f" -> {func.split('.')[-1]}")
+                    else:
+                        # Direct source, e.g. os.system(sys.argv[1]): no
+                        # tainted variable, so _cmd_dynamic gives no note
+                        # and the finding ranks P2. Consult ctx.flow(),
+                        # as CMD001/CMD003 do, to surface the source.
+                        _flow_var, flow_src = ctx.flow(args, i)
+                        taint = _taint_note(_flow_var, flow_src,
+                                            func.split('.')[-1])
+                    out.append(ctx.hit(
+                        "CMD002", "critical",
+                        "Command injection via shell (Python)", i,
+                        CMD_WHY,
+                        "Use subprocess.run([...]) with an argument list and "
+                        "shell=False (the default).",
+                        taint=taint, call=args))
     return out
 
 
@@ -2934,28 +4017,34 @@ def rule_CMD003(ctx):
         if args is None:
             continue
         taint_var, taint_src = ctx.flow(args, i)
+        # Direct sources count too: ctx.flow() returns a bare source
+        # (e.g. os.Args[1]) as taint_src with no tainted variable, and
+        # using it straight in exec.Command is just as injectable as
+        # routing it through a variable first (issue #384).
         if re.search(r'"sh"\s*,\s*"-c"', args) and (
-                taint_var or re.search(r",\s*[a-zA-Z_]\w*\s*\)?\s*$", args)):
+                taint_var or taint_src
+                or re.search(r",\s*[a-zA-Z_]\w*\s*\)?\s*$", args)):
             out.append(ctx.hit(
                 "CMD003", "critical", "Shell invocation via exec.Command (Go)",
                 i, CMD_WHY,
                 "Call the binary directly with exec.Command(name, args...) "
                 "and never route user input through sh -c.",
                 taint=_taint_note(taint_var, taint_src, "exec.Command")))
-        elif taint_var:
+        elif taint_var or taint_src:
             tainted_vars = [v for v in ctx.taint_asof(i)
                             if word_in(args, v)]
             direct = any(re.search(p, _strip_go_strings(args))
                          for p in TAINT_SOURCES["go"])
-            if (not direct and tainted_vars
+            if (not direct and not taint_src and tainted_vars
                     and all(_go_allowlisted(ctx, args, v, i)
                             for v in tainted_vars)):
                 # Every tainted argument was validated against an
                 # explicit allowlist before the sink (issue #264): each
                 # value can only be one of the listed literals, so it
                 # cannot inject an argument. One unvalidated argument —
-                # or a taint source written inline in the call — keeps
-                # the finding.
+                # or a taint source written inline in the call (issue
+                # #384: a bare source such as os.Args[1] always fires)
+                # — keeps the finding.
                 continue
             out.append(ctx.hit(
                 "CMD003", "high", "Tainted arg to exec.Command (Go)", i,
@@ -3149,6 +4238,151 @@ def rule_CMD005(ctx):
     return out
 
 
+def rule_CMD006(ctx):
+    """C# Process.Start / ProcessStartInfo with user-controlled input."""
+    out = []
+    for i, line in enumerate(ctx.lines, 1):
+        code = _code_line(line, "cs")
+        for pat, sink in ((r"Process\.Start", "Process.Start"),
+                          (r"new\s+ProcessStartInfo", "ProcessStartInfo")):
+            args = call_args(code, pat)
+            if args is None:
+                continue
+            taint_var, taint_src = ctx.flow(args, i)
+            dynamic = (_cs_interp_present(args)
+                       or re.search(r'"\s*\+\s*|\+\s*"', args) is not None
+                       or _first_arg(args).strip() in ctx.formatted_at(i))
+            # cmd.exe / powershell with a /c / -Command flag routes the
+            # rest through a shell: only a dynamic argument makes it
+            # injection, like Go's sh -c (CMD003).
+            shell = (re.search(r'(?i)"(cmd(\.exe)?|powershell(\.exe)?)"',
+                               args) is not None
+                     and re.search(r'"(-c|/c|-Command)\b', args) is not None)
+            if shell and (taint_var or taint_src or dynamic
+                         or re.search(r"[A-Za-z_]\w*\s*\)?\s*$", args)):
+                out.append(ctx.hit(
+                    "CMD006", "critical",
+                    f"Shell invocation via {sink} (C#)", i,
+                    CMD_WHY,
+                    "Call the binary directly with an argument array and "
+                    "never route user input through cmd.exe /c or "
+                    "powershell -Command.",
+                    taint=_taint_note(taint_var, taint_src, sink)))
+            elif taint_var or taint_src:
+                out.append(ctx.hit(
+                    "CMD006", "high",
+                    f"Tainted arg to {sink} (C#)", i,
+                    "User input reaches a process argument. Lower risk than "
+                    "a shell, but argument injection is still possible.",
+                    "Validate/allowlist the argument; avoid cmd.exe /c and "
+                    "powershell -Command entirely.",
+                    taint=_taint_note(taint_var, taint_src, sink)))
+            elif dynamic:
+                out.append(ctx.hit(
+                    "CMD006", "high",
+                    f"Dynamic command via {sink} (C#)", i,
+                    CMD_WHY,
+                    "Call the binary directly with an argument array and "
+                    "never build the command from dynamic strings.",
+                    taint=_taint_note(taint_var, taint_src, sink)))
+        # psi.Arguments = <value> — the arguments can be set after the
+        # ProcessStartInfo constructor, so the assignment is a sink too.
+        m = re.search(r"\.Arguments\s*=\s*(.+?);?\s*$", code)
+        if m:
+            rhs = m.group(1).strip()
+            taint_var, taint_src = ctx.flow(rhs, i)
+            dynamic = (_cs_interp_present(rhs)
+                       or re.search(r'"\s*\+\s*|\+\s*"', rhs) is not None
+                       or rhs in ctx.formatted_at(i))
+            if taint_var or taint_src or dynamic:
+                out.append(ctx.hit(
+                    "CMD006", "high",
+                    "Tainted/dynamic Arguments on ProcessStartInfo (C#)", i,
+                    "User input reaches a process argument. Lower risk than "
+                    "a shell, but argument injection is still possible.",
+                    "Validate/allowlist the argument; avoid cmd.exe /c and "
+                    "powershell -Command entirely.",
+                    taint=_taint_note(taint_var, taint_src, "Arguments")))
+    return out
+
+
+def rule_CMD007(ctx):
+    """Rust Command::new with sh -c / tainted args (issue #43).
+
+    `Command::new("sh").arg("-c").arg(cmd)` hands the shell a string
+    the attacker controls (critical); a tainted program or argument
+    without a shell is argument injection (high). A literal program
+    with literal args — including a literal `-c` argument — stays
+    silent. Builder chains split across lines are read as a whole.
+    The `-c` flag is shell severity only for a shell program (or an
+    unknown, variable program); `cmd` with `/C` is the Windows shell
+    form. String-literal contents are inert: a tainted name that
+    merely appears inside a literal ("echo cmd") is not a reference.
+    """
+    out = []
+    for i, line in enumerate(ctx.lines, 1):
+        if "Command::new" not in line:
+            continue
+        args = call_args(line, r"Command::new")
+        if args is None:
+            continue
+        # Join builder-chain continuations (.arg/.args/.output on later
+        # lines) so a chain split across lines is judged as a whole.
+        chain = _code_line(line, "rs")
+        j = i
+        while j < len(ctx.lines):
+            nxt = _code_line(ctx.lines[j], "rs").strip()
+            if nxt.startswith("."):
+                chain += " " + nxt
+                j += 1
+            else:
+                break
+        first = _first_arg(args).strip()
+        prog = first[1:-1] if is_string_literal(first) else None
+        # String contents are inert: blank them (keeping format! {…})
+        # before flow checks, so a literal word cannot pose as a
+        # tainted variable. The shell-flag checks below run on the
+        # unblanked chain: they match the literal flags themselves.
+        taint_var, taint_src = ctx.flow(_rs_strip_strings(chain), i)
+        # .arg("-c") / .args(&["-c", ...]) / .args(["-c", ...]) turns
+        # the command into a shell; the whitespace sits inside the
+        # optional group, so a long whitespace run cannot make the
+        # match quadratic.
+        has_dash_c = re.search(
+            r"\.args?\s*\(\s*(?:&?\[\s*)?\"-c\"", chain) is not None
+        has_slash_c = re.search(
+            r"\.args?\s*\(\s*(?:&?\[\s*)?\"/[Cc]\"", chain) is not None
+        if prog is None:
+            is_shell = has_dash_c or has_slash_c
+        elif prog in ("cmd", "cmd.exe"):
+            is_shell = has_slash_c
+        else:
+            is_shell = prog in ("sh", "bash", "zsh", "dash", "ash",
+                                "ksh") and has_dash_c
+        # a variable passed right after the shell flag (or inside the
+        # same .args array) counts as shell input even if the taint
+        # map does not know it.
+        flag_var = re.search(
+            r'(?:"-c"|"/[Cc]")\s*(?:\)\s*)?\.args?\s*\(\s*[A-Za-z_]\w*'
+            r'|(?:"-c"|"/[Cc]")\s*,\s*[A-Za-z_]\w*', chain) is not None
+        if is_shell and (taint_var or taint_src or flag_var):
+            out.append(ctx.hit(
+                "CMD007", "critical",
+                "Shell invocation via Command::new (Rust)", i,
+                CMD_WHY,
+                "Call the binary directly with Command::new(name).arg(...) "
+                "and never route user input through sh -c.",
+                taint=_taint_note(taint_var, taint_src, "Command::new")))
+        elif taint_var or taint_src:
+            out.append(ctx.hit(
+                "CMD007", "high", "Tainted arg to Command::new (Rust)", i,
+                "User input reaches a process argument. Lower risk than "
+                "sh -c, but argument injection is still possible.",
+                "Validate/allowlist the argument; avoid sh -c entirely.",
+                taint=_taint_note(taint_var, taint_src, "Command::new")))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # PATH — path traversal / local file inclusion
 # ---------------------------------------------------------------------------
@@ -3160,12 +4394,86 @@ FILE_SINKS = {
     "go": [r"(?:os|ioutil)\.(Open|OpenFile|ReadFile|WriteFile|Create)\s*\("],
     "php": [r"(?i)\b(file_get_contents|file_put_contents|fopen|readfile|"
             r"include|include_once|require|require_once)\s*\(?"],
+    # Ruby (issue #206): File.read/open/write/foreach, IO.read and
+    # send_file take the path as their first argument. No trailing
+    # r"\s*\(" here: _rb_call_args adds it for parenthesised calls and
+    # matches command-style `send_file path` without it. send_data is
+    # deliberately absent — its first argument is file *contents*,
+    # not a path.
+    "rb": [r"\bFile\.(?:read|open|write|foreach)\b",
+           r"\bIO\.read\b",
+           r"(?<![\w.])send_file\b"],
+    # Rust (issue #43): std::fs free functions and File methods take
+    # the path as their first argument (also matches std::fs:: / tokio::fs::).
+    "rs": [r"\bfs::(?:read|read_to_string|write)\s*\(",
+           r"\bFile::(?:open|create)\s*\("],
 }
+
+
+def _path001_rb(ctx, lineno, stripped):
+    """PATH001 on one Ruby line; None when the line is clean.
+
+    Only the first (path) argument is checked — `File.write`'s second
+    argument is file contents, not a path. _rb_call_args handles
+    parenthesised, command-style (`send_file path`) and multi-line
+    calls, on literal-stripped lines so a sink named inside a string
+    or a comment stays silent while live #{...} interpolation is kept.
+    """
+    for pat in FILE_SINKS["rb"]:
+        calls = list(_rb_call_args(ctx, lineno, pat, stripped))
+        raw_calls = list(_rb_call_args(ctx, lineno, pat))
+        # Stripping only removes matches, so equal counts mean the two
+        # lists are the same calls in the same order.
+        aligned = len(calls) == len(raw_calls)
+        for idx, (m, args) in enumerate(calls):
+            first = _first_arg(args).strip()
+            if not first:
+                continue
+            # A fixed literal path stays silent; a double-quoted string
+            # only counts as a literal when it has no live #{...}.
+            if is_string_literal(first) and not _rb_interp_present(first):
+                continue
+            taint_var, taint_src = ctx.flow(first, lineno)
+            dynamic = (taint_var is not None or taint_src is not None
+                       or "+" in first or _rb_interp_present(first))
+            # ".." is PATH002's territory — check the raw first
+            # argument, since stripping blanks the literal that
+            # carries the traversal sequence. When the lists do not
+            # align (a sink named inside a string literal), do not
+            # suppress: fire rather than risk missing the finding.
+            raw_first = _first_arg(raw_calls[idx][1]) if aligned else None
+            if dynamic and (raw_first is None or ".." not in raw_first):
+                return ctx.hit(
+                    "PATH001", "high",
+                    "File access with user-influenced path", lineno,
+                    "An attacker-controlled path reaches a file operation: "
+                    "read arbitrary files (/etc/passwd), overwrite code, or "
+                    "include remote/local payloads.",
+                    "Resolve against an allowlisted base directory "
+                    "(realpath + startswith check), reject '..' and absolute "
+                    "paths, map input through an allowlist.",
+                    taint=_taint_note(taint_var, taint_src,
+                                     re.sub(r"\s*\($", "",
+                                            m.group(0)).strip() + "()"))
+    return None
 
 
 def rule_PATH001(ctx):
     """File operation on user-influenced path."""
     out = []
+    if ctx.lang == "rb":
+        # String-literal contents are inert: a call mentioned only
+        # inside one ("File.read(params[:x])") must not fire, while
+        # live #{...} interpolation inside a string is code and is
+        # kept. Comment stripping comes first, so a commented-out
+        # call stays silent.
+        stripped = [_rb_strip_literals(_code_line(l, "rb"))
+                    for l in ctx.lines]
+        for i, _line in enumerate(ctx.lines, 1):
+            hit = _path001_rb(ctx, i, stripped)
+            if hit is not None:
+                out.append(hit)
+        return out
     for i, line in enumerate(ctx.lines, 1):
         for pat in FILE_SINKS[ctx.lang]:
             m = re.search(pat, line)
@@ -3173,7 +4481,13 @@ def rule_PATH001(ctx):
                 continue
             func = m.group(0)
             fname = re.sub(r"\s*\($", "", func)
-            args = call_args(line, re.escape(fname))
+            if ctx.lang == "rs":
+                # a Rust call may split across lines; collect its
+                # arguments the same way _sqli_rs does (issue #43).
+                args = next(
+                    _iter_call_args(ctx.lines, i, re.escape(fname)), None)
+            else:
+                args = call_args(line, re.escape(fname))
             if args is None:
                 # PHP allows paren-less: include $file; / require "x.php";
                 rest = line[m.end():].strip().rstrip(";").strip()
@@ -3209,7 +4523,13 @@ def rule_PATH002(ctx):
                 continue
             func = m.group(0)
             fname = re.sub(r"\s*\($", "", func)
-            args = call_args(line, re.escape(fname))
+            if ctx.lang == "rs":
+                # a Rust call may split across lines; collect its
+                # arguments the same way _sqli_rs does (issue #43).
+                args = next(
+                    _iter_call_args(ctx.lines, i, re.escape(fname)), None)
+            else:
+                args = call_args(line, re.escape(fname))
             if args is None:
                 # PHP allows paren-less: include $file;
                 rest = line[m.end():].strip().rstrip(";").strip()
@@ -3398,6 +4718,10 @@ def rule_CRY001(ctx):
                r"password.{0,60}(md5\.New|md5\.Sum)"],
         "php": [r"(?i)(md5\s*\().{0,60}password|"
                r"password.{0,60}\bmd5\s*\("],
+        "cs": [r"(?i)(MD5\.Create).{0,60}password|"
+               r"password.{0,60}(MD5\.Create)"],
+        "rs": [r"(?i)(Md5::new|Md5::digest|md5::compute|md5::Md5).{0,60}(?:password|token)|"
+               r"(?:password|token).{0,60}(Md5::new|Md5::digest|md5::compute|md5::Md5)"],
     }
     findings = regex_rule(
         ctx, "CRY001", "high", "MD5 used for password hashing", pats,
@@ -3424,6 +4748,10 @@ def rule_CRY002(ctx):
                r"password.{0,60}(sha1\.New|sha1\.Sum)"],
         "php": [r"(?i)(sha1\s*\().{0,60}password|"
                r"password.{0,60}\bsha1\s*\("],
+        "cs": [r"(?i)(SHA1\.Create).{0,60}password|"
+               r"password.{0,60}(SHA1\.Create)"],
+        "rs": [r"(?i)(Sha1::new|Sha1::digest|sha1::compute|sha1::Sha1).{0,60}(?:password|token)|"
+               r"(?:password|token).{0,60}(Sha1::new|Sha1::digest|sha1::compute|sha1::Sha1)"],
     }
     findings = regex_rule(
         ctx, "CRY002", "high", "SHA-1 used for password hashing", pats,
@@ -3439,6 +4767,38 @@ def rule_CRY002(ctx):
     return findings
 
 
+def rule_CRY006(ctx):
+    """SHA-256/SHA-512 used with passwords (fixes #162)."""
+    pats = {
+        "js": [r"(?i)(\bsha256|\bsha512|createHash\s*\(\s*['\"](sha256|sha512)['\"]).{0,60}password|"
+               r"password.{0,60}(\bsha256|\bsha512|createHash\s*\(\s*['\"](sha256|sha512)['\"])"],
+        "py": [r"(?i)(hashlib\.sha256|hashlib\.sha512|\bsha256\s*\(|\bsha512\s*\().{0,60}password|"
+               r"password.{0,60}(hashlib\.sha256|hashlib\.sha512|\bsha256\s*\(|\bsha512\s*\()"],
+        "go": [r"(?i)(sha256\.New|sha256\.Sum256|sha512\.New|sha512\.Sum512).{0,60}password|"
+               r"password.{0,60}(sha256\.New|sha256\.Sum256|sha512\.New|sha512\.Sum512)"],
+        "php": [r"(?i)(hash\s*\(\s*['\"](sha256|sha512)['\"]).{0,60}password|"
+                r"password.{0,60}(hash\s*\(\s*['\"](sha256|sha512)['\"])"],
+        "cs": [r"(?i)(SHA256\.Create|SHA512\.Create).{0,60}password|"
+               r"password.{0,60}(SHA256\.Create|SHA512\.Create)"],
+        "rs": [r"(?i)(Sha256::new|Sha256::digest|sha2::Sha256|Sha512::new|Sha512::digest|sha2::Sha512).{0,60}password|"
+               r"password.{0,60}(Sha256::new|Sha256::digest|sha2::Sha256|Sha512::new|Sha512::digest|sha2::Sha512)"],
+    }
+    findings = regex_rule(
+        ctx, "CRY006", "high", "SHA-256/SHA-512 used for password hashing", pats,
+        "SHA-256/SHA-512 are fast, unsalted hashes — GPU-friendly, so "
+        "password hashes fall to brute force. (Same flaw as MD5/SHA-1, "
+        "just with a longer digest.)",
+        "Use bcrypt, scrypt or Argon2id (never fast hashes) for passwords.")
+    if ctx.lang == "rb":
+        for digest in ("SHA256", "SHA512"):
+            findings.extend(_rb_password_digest_findings(
+                ctx, "CRY006", digest, "SHA-256/SHA-512 used for password hashing",
+                "SHA-256/SHA-512 are fast, unsalted hashes — GPU-friendly, so "
+                "password hashes fall to brute force.",
+                "Use bcrypt, scrypt or Argon2id (never fast hashes) for passwords."))
+    return findings
+
+
 def rule_CRY003(ctx):
     """DES / 3DES / RC4 / deprecated ciphers."""
     pats = {
@@ -3448,6 +4808,9 @@ def rule_CRY003(ctx):
         "go": [r"\bdes\.NewCipher\b", r"\bdes\.NewTripleDESCipher\b",
                r"\brc4\.NewCipher\b"],
         "php": [r"(?i)['\"]des(-ede3?)?['\"]", r"MCRYPT_DES\b"],  # loophalt: skip=CRY003
+        "cs": [r"\bDES\.Create\s*\(", r"\bTripleDES\.Create\s*\(",
+               r"\bDESCryptoServiceProvider\b",
+               r"\bTripleDESCryptoServiceProvider\b"],
     }
     return regex_rule(
         ctx, "CRY003", "medium", "Weak cipher (DES/3DES/RC4)", pats,
@@ -3704,6 +5067,51 @@ def rule_EVAL001(ctx):
     return out
 
 
+def rule_EVAL006(ctx):
+    """Python dynamic import of a user-controlled module name (issue #366)."""
+    out = []
+    sinks = [
+        ("importlib.import_module", r"importlib\s*\.\s*import_module"),
+        ("__import__", r"(?<![\w.])__import__"),
+    ]
+    for i, line in enumerate(ctx.lines, 1):
+        for name, pat in sinks:
+            if not re.search(pat + r"\s*\(", line):
+                continue
+            args = call_args(line, pat)
+            if args is None:
+                continue
+            first = _first_arg(args)
+            if first is None:
+                continue
+            first = first.strip()
+            if not first:
+                continue
+            if is_string_literal(first) or is_single_string_literal(first):
+                continue
+            taint_var, taint_src = ctx.flow(first, i)
+            dynamic = (
+                re.match(r"""f['"]""", first) is not None
+                or re.search(r"""['"]\s*%\s*(\(|\w)""", first) is not None
+                or ".format(" in first
+                or re.search(r"""['"]\s*\+\s*|\+\s*['"]""", first) is not None
+                or first in ctx.formatted_at(i)
+            )
+            if not (dynamic or taint_var or taint_src):
+                continue
+            out.append(ctx.hit(
+                "EVAL006", "critical",
+                "Dynamic import of user-controlled module",
+                i,
+                "importlib.import_module() and __import__() load and execute "
+                "an arbitrary module — a user-controlled module name gives "
+                "arbitrary code execution.",
+                "Never import a user-controlled module name. Use an "
+                "allowlist of permitted modules and import only those.",
+                taint=_taint_note(taint_var, taint_src, name)))
+    return out
+
+
 def rule_EVAL002(ctx):
     """new Function() with dynamic input (JS/TS)."""
     out = []
@@ -3761,6 +5169,39 @@ def rule_EVAL002(ctx):
                     "Pass a function reference or arrow function instead of "
                     "a string.",
                     taint=_taint_note(taint_var, taint_src, name + "()")))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# EVAL005 — Node vm module executes user-controlled code (issue #365)
+# ---------------------------------------------------------------------------
+
+def rule_EVAL005(ctx):
+    """Node vm module executes user-controlled code (JS)."""
+    out = []
+    sinks = [
+        ("runInNewContext", r"\bvm\s*\.\s*runInNewContext"),
+        ("runInThisContext", r"\bvm\s*\.\s*runInThisContext"),
+        ("runInContext", r"\bvm\s*\.\s*runInContext"),
+        ("compileFunction", r"\bvm\s*\.\s*compileFunction"),
+    ]
+    for i, line in enumerate(ctx.lines, 1):
+        for name, pat in sinks:
+            if not re.search(pat + r"\s*\(", line):
+                continue
+            args = call_args(line, pat)
+            if args is None or not _dynamic_arg(ctx, args, i):
+                continue
+            first = _first_arg(args)
+            taint_var, taint_src = ctx.flow(first, i)
+            out.append(ctx.hit(
+                "EVAL005", "high", "Node vm module executes user-controlled code", i,
+                f"vm.{name}() compiles a string to code and executes "
+                "it — the same arbitrary-code-execution risk class "
+                "as eval(). A vm context is not a sandbox.",
+                "Never pass user-controlled code to the vm module. "
+                "Refactor to static functions or a lookup table.",
+                taint=_taint_note(taint_var, taint_src, f"vm.{name}()")))
     return out
 
 
@@ -4455,6 +5896,7 @@ def rule_TLS001(ctx):
         "py": [r"\bverify\s*=\s*False\b"],
         "php": [r"CURLOPT_SSL_VERIFYPEER\s*,\s*false"],
         "rb": [r"\.\s*verify_mode\s*=(?:\s|\\\r?\n)*OpenSSL::SSL::VERIFY_NONE\b"],
+        "rs": [r"danger_accept_invalid_certs\s*\(\s*true\s*\)"],
     }
     why = ("Disabling certificate verification opens every HTTPS call to "
            "man-in-the-middle interception and credential theft.")
@@ -4489,7 +5931,10 @@ def rule_DBG001(ctx):
         "js": [r"(?i)\bdebug\s*:\s*true\b"],
         "py": [r"\bapp\.run\s*\([^)]*debug\s*=\s*True",
                r"(?i)^DEBUG\s*=\s*True"],
-        "go": [],
+        "go": [r"_\s+\"net/http/pprof\"",
+               r"\bpprof\.(?:Handler|Index|Cmdline|Profile|Symbol|Trace)\b",
+               r"_\s+\"expvar\"",
+               r"\bexpvar\.Handler\s*\("],
         "php": [r"ini_set\s*\(\s*['\"]display_errors['\"]\s*,\s*['\"]?1",
                 r"(?i)\bdisplay_errors\s*=\s*On"],
     }
@@ -4497,11 +5942,92 @@ def rule_DBG001(ctx):
         ctx, "DBG001", "medium", "Debug mode enabled", pats,
         "Debug mode exposes stack traces, the interactive debugger and "
         "config values to anyone who triggers an error.",
-        "Disable debug in production (env-gated config, DEBUG=False).")
+        "Disable debug in production (env-gated config, DEBUG=False; "
+        "in Go, build-tag or flag-gate the pprof/expvar debug server, "
+        "or serve it on a separate localhost-only listener).")
+
+
+def _err001_rb_stmt(text):
+    """Text up to the first ';' at bracket depth 0 (end of statement).
+
+    A ';' inside a render/halt argument list (e.g. inside #{...} or a
+    hash) is not a statement end, so bracket depth is tracked.
+    """
+    depth = 0
+    for k, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
+            return text[:k]
+    return text
+
+
+def _err001_rb_args_leak(args, needs_form):
+    """True if render/halt args leak exception details to the client.
+
+    A render leaks only through a response body form (json/plain/status/
+    body); a halt body is the response itself, so any exception detail
+    in its args leaks. Rescue variables are usually `e`, but `error`,
+    `exception` and `err` are common too; `$!` is the implicit exception.
+    """
+    if needs_form and not re.search(r"\b(?:json|plain|status|body)\s*:", args):
+        return False
+    return re.search(
+        r"(?:\b(?:e|error|exception|err)\.(?:message|full_message|backtrace|to_s)"
+        r"|\$!\.(?:message|full_message|backtrace|to_s))\b", args) is not None
+
+
+def _err001_rb_hit(code, start):
+    """True if a render/halt call starting on code[start - 1] leaks."""
+    line = code[start - 1]
+    if not re.search(r"\b(?:render|halt)\b", line):
+        return False
+    for func_pat, needs_form in ((r"\brender\b", True), (r"\bhalt\b", False)):
+        # Parenthesised calls: args may span lines until parens balance.
+        for args in _iter_call_args(code, start, func_pat):
+            if _err001_rb_args_leak(args, needs_form):
+                return True
+        # Command-style calls: rest of the line, joined across lines
+        # while a hash/array stays open (multiline render json: {...}).
+        for m in re.finditer(func_pat + r"(?!\s*\()", line):
+            args = _err001_rb_stmt(line[m.end():])
+            depth = sum(args.count(c) for c in "([{") - sum(
+                args.count(c) for c in ")]}")
+            j = start
+            while depth > 0 and j < len(code) and j - start < 8:
+                args += "\n" + _err001_rb_stmt(code[j])
+                depth = sum(args.count(c) for c in "([{") - sum(
+                    args.count(c) for c in ")]}")
+                j += 1
+            if _err001_rb_args_leak(args, needs_form):
+                return True
+    return False
+
+
+def _err001_rb(ctx, why, fix):
+    """Ruby ERR001 on comment- and literal-stripped lines.
+
+    Comments and inert string contents are stripped first (via the same
+    helpers PATH001 uses), so a commented-out render or a quoted example
+    stays silent, while live #{...} interpolation is kept and still
+    detected.
+    """
+    code = [_rb_strip_literals(_code_line(l, "rb")) for l in ctx.lines]
+    return [ctx.hit("ERR001", "medium", "Exception details leaked to client",
+                    i, why, fix)
+            for i in range(1, len(code) + 1) if _err001_rb_hit(code, i)]
 
 
 def rule_ERR001(ctx):
     """Stack traces / exception details sent to the client."""
+    why = ("Stack traces and raw exception messages disclose paths, library "
+           "versions and internals that help attackers aim exploits.")
+    fix = ("Log the full error server-side; return a generic message and "
+           "correlation ID to the client.")
+    if ctx.lang == "rb":
+        return _err001_rb(ctx, why, fix)
     pats = {
         "js": [r"\.(send|json)\s*\([^)]*err\.stack",
                r"\.(send|json)\s*\([^)]*\.stack\b"],
@@ -4512,10 +6038,7 @@ def rule_ERR001(ctx):
     }
     return regex_rule(
         ctx, "ERR001", "medium", "Exception details leaked to client", pats,
-        "Stack traces and raw exception messages disclose paths, library "
-        "versions and internals that help attackers aim exploits.",
-        "Log the full error server-side; return a generic message and "
-        "correlation ID to the client.")
+        why, fix)
 
 
 # ---------------------------------------------------------------------------
@@ -4671,6 +6194,13 @@ _NOSQL_SINKS = {
     "php": r"->(find|findOne|findOneAndUpdate|findOneAndDelete|updateOne|"
            r"updateMany|deleteOne|deleteMany|replaceOne|aggregate|"
            r"countDocuments)\s*\(",
+    # Go (mongo-driver): same method set, capitalised as the driver spells
+    # them. FindById has no Go counterpart; the driver has FindOne.
+    # FindOneAndUpdate/Delete/Replace are the driver's find-and-modify
+    # methods — a request-derived filter passed to them is NOSQL001 too.
+    "go": r"\.(Find|FindOne|FindOneAndUpdate|FindOneAndDelete|"
+          r"FindOneAndReplace|UpdateOne|UpdateMany|DeleteOne|DeleteMany|"
+          r"ReplaceOne|Aggregate|CountDocuments)\s*\(",
 }
 
 # PHP scalar casts of a superglobal read ((int)$_GET['x'], intval($_GET['x'])):
@@ -4684,6 +6214,263 @@ _PHP_SCALAR_ONLY_RE = re.compile(
     r"\s*(?:" + _PHP_SCALAR_SRC_RE.pattern + r")\s*;?\s*")
 
 
+# Go scalar conversions of a request read (strconv.Atoi(r.FormValue("id")),
+# int64(q)): the value is a scalar, so it cannot smuggle an operator
+# array or $where — same idea as the PHP scalar handling above.
+_GO_SCALAR_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:strconv\.(?:Atoi|ParseInt|ParseUint|ParseFloat"
+    r"|ParseBool)|(?:int|int8|int16|int32|int64|uint|uint8|uint16|uint32"
+    r"|uint64|float32|float64|bool))\s*\(")
+_GO_SCALAR_ONLY_RE = re.compile(
+    r"\s*(?:strconv\.(?:Atoi|ParseInt|ParseUint|ParseFloat|ParseBool)"
+    r"|(?:int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64"
+    r"|float32|float64|bool))\s*\(.*\)\s*;?\s*")
+
+
+def _go_strip_scalar(text):
+    """Text with Go scalar conversions replaced by "0".
+
+    Paren-aware: strconv.Atoi(r.FormValue("id")) nests a call, so a
+    flat [^)]* cannot span it. A scalar result cannot carry a document
+    or an operator, so it is inert for NOSQL001 either way.
+    """
+    out = []
+    i = 0
+    while True:
+        m = _GO_SCALAR_CALL_RE.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.start()])
+        depth = 0
+        j = m.end() - 1  # at the opening paren
+        in_str = None
+        while j < len(text):
+            ch = text[j]
+            if in_str:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            elif ch in "\"'`":
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append("0")
+        i = j + 1
+    return "".join(out)
+
+
+def _go_balance(text):
+    """Net open-delimiter depth of string-stripped text (0 = balanced)."""
+    depth = 0
+    for ch in _strip_strings(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+    return depth
+
+
+_GO_FUNC_START_RE = re.compile(r"^\s*func\s")
+_GO_MAP_WRITE_RE = re.compile(
+    r"([A-Za-z_]\w*)\s*\[[^\]]*\]\s*=(?!=)\s*(.+)")
+
+
+def _go_collect_rhs(ctx, rhs, lineno):
+    """RHS text with continuation lines appended until balanced.
+
+    A composite literal formatted across lines (bson.M{...} with the
+    request value on a later line) is one assignment: the first line
+    alone (bson.M{) carries no taint. Continuation lines are taken
+    comment-stripped; depth is counted on string-stripped text so a
+    brace inside a literal does not close the literal early.
+    """
+    text = rhs
+    j = lineno  # 0-based index of the line after the assignment
+    while _go_balance(text) > 0 and j < len(ctx.lines):
+        nxt = _code_line(ctx.lines[j], "go")
+        text += "\n" + nxt
+        j += 1
+    return text
+
+
+def _go_var_rhs(ctx, var, upto, _depth=0, _seen=()):
+    """(RHS, lineno) of the effective `var := ...` / `var = ...`
+    assignment before line `upto` (1-based, exclusive), else (None, None).
+
+    Only the latest assignment counts, so a filter rebuilt from
+    literals after a tainted one stays clean — mirrors
+    _php_var_shell_safe and _taint_step's indent rule. Used by
+    NOSQL001: taint does not propagate through composite literals
+    (issue #222), so a filter variable built with bson.M{...tainted...}
+    is invisible to ctx.flow and its assignment has to be resolved here.
+
+    Effective assignment: the last one, except a tainted assignment
+    survives a later clean one that sits nested deeper (inside an
+    if/else or other block) — the nested reassignment may not run, so
+    the tainted path stays live. A clean reassignment at the same or
+    an outer indent shadows it, as in _taint_step. Assignments are
+    looked up only inside the enclosing function, so a same-named
+    variable in another function cannot leak in (issue #157 review).
+
+    Aliases are resolved recursively (f2 := f1 checks f1's filter),
+    multiline composite literals are collected whole, and indexed map
+    writes (filter["k"] = v) after the assignment are appended, since
+    they populate the filter the query actually sees.
+    """
+    # Enclosing function: assignments before it belong to another scope.
+    start = 0
+    for idx in range(upto - 2, -1, -1):
+        if _GO_FUNC_START_RE.match(_code_line(ctx.lines[idx], "go")):
+            start = idx + 1
+            break
+    assigns = []
+    for idx in range(start, upto - 1):
+        code = _code_line(ctx.lines[idx], "go")
+        m = _assign_match(code, ASSIGN_PATTERNS["go"][0], "go")
+        if not m or m.group(1) != var:
+            continue
+        # avoid `==`, `!=`, `<=`, `>=` false matches
+        before = code[m.start():]
+        if re.match(r"[@$]{0,2}[A-Za-z_$\w]*\s*[=!<>]=\s*", before):
+            continue
+        assigns.append((m.group(2), idx + 1, _indent(ctx.lines[idx])))
+    if not assigns:
+        return None, None
+    rhs, lineno, ind = assigns[-1]
+    # A tainted assignment survives a later clean one nested deeper:
+    # walk back for the latest tainted assignment that no assignment
+    # between it and the last one shadows (a same-or-outer-indent
+    # assignment in between always runs, so it shadows).
+    for k in range(len(assigns) - 2, -1, -1):
+        e_rhs, e_lineno, e_ind = assigns[k]
+        if e_ind >= ind:
+            continue
+        if any(assigns[j][2] <= e_ind
+               for j in range(k + 1, len(assigns) - 1)):
+            continue
+        full = _go_collect_rhs(ctx, e_rhs, e_lineno)
+        tv, ts = ctx.flow(_strip_strings(full), e_lineno)
+        if tv or ts:
+            rhs, lineno, ind = e_rhs, e_lineno, e_ind
+            break
+    # Aliases: f2 := f1 resolves to f1's filter (depth-limited, and a
+    # cycle such as f1 := f2; f2 := f1 stops at the first repeat).
+    alias_target = None
+    alias_lineno = None
+    bare = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*;?\s*", rhs)
+    if bare and _depth < 4 and var not in _seen:
+        alias_target = bare.group(1)
+        alias_lineno = lineno
+        r2, l2 = _go_var_rhs(ctx, alias_target, lineno, _depth + 1,
+                             _seen + (var,))
+        if r2 is not None:
+            rhs, lineno = r2, l2
+    rhs = _go_collect_rhs(ctx, rhs, lineno)
+    # Indexed map writes populate the filter after its assignment
+    # (and, for an alias, after the alias — both names share the map).
+    write_from = alias_lineno if alias_target else lineno
+    writes = []
+    for idx in range(write_from, upto - 1):
+        code = _code_line(ctx.lines[idx], "go")
+        m = re.search(_GO_MAP_WRITE_RE, code)
+        if m and (m.group(1) == var or m.group(1) == alias_target):
+            writes.append(code)
+    if writes:
+        rhs = rhs + "\n" + "\n".join(writes)
+    return rhs, lineno
+
+
+def _go_var_in_scope(ctx, var, upto):
+    """True if `var`'s taint at line `upto` comes from this function.
+
+    A same-named variable tainted in another function (or an unseeded
+    parameter) must not flag this sink: the file-wide taint map does
+    not track function scope, so a `filter` tainted in func a would
+    otherwise flag a clean `filter` parameter in func b. A parameter
+    the inter-procedural pass seeded as tainted (every call site passes
+    tainted data) is in scope for its own function's lines.
+    """
+    rhs, _lineno = _go_var_rhs(ctx, var, upto)
+    if rhs is not None:
+        return True
+    for (name, start, end, _desc) in ctx.scoped:
+        if name == var and start < upto <= end + 1:
+            return True
+    return False
+
+
+def _go_call_text(ctx, i, m):
+    """Full text of the sink call starting at match `m` on line `i`.
+
+    A Mongo call split across lines (filter on a continuation line)
+    is one call: collect lines until the delimiters balance. The
+    finding is still reported on the sink line.
+    """
+    text = _code_line(ctx.lines[i - 1][m.start():], "go")
+    depth = _go_balance(text)
+    j = i  # 0-based index of the next line
+    while depth > 0 and j < len(ctx.lines):
+        nxt = _code_line(ctx.lines[j], "go")
+        text += "\n" + nxt
+        depth += _go_balance(nxt)
+        j += 1
+    return text
+
+
+def _go_filter_arg(call_text):
+    """Filter argument of a mongo-driver call.
+
+    The filter is the argument after the context (Find(ctx, filter,
+    ...)); when no context is passed it is the first argument. The
+    update document and options are not the filter, so a tainted
+    update with a literal filter stays silent. Returns the whole call
+    text when it cannot be parsed, so a malformed call is still
+    checked in full.
+    """
+    open_idx = call_text.find("(")
+    if open_idx < 0:
+        return call_text
+    depth = 0
+    in_str = None
+    close_idx = -1
+    j = open_idx
+    while j < len(call_text):
+        ch = call_text[j]
+        if in_str:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in "\"'`":
+            in_str = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = j
+                break
+        j += 1
+    if close_idx < 0:
+        return call_text
+    parts = _split_top_level_args(call_text[open_idx + 1:close_idx])
+    if not parts:
+        return call_text
+    if len(parts) > 1 and re.match(
+            r"\s*(?:context\.|ctx|c)\b", parts[0]):
+        return parts[1]
+    return parts[0]
+
+
 def rule_NOSQL001(ctx):
     """User input flowing into a MongoDB-style query."""
     out = []
@@ -4694,6 +6481,13 @@ def rule_NOSQL001(ctx):
     # to files that use the MongoDB library (not e.g. Doctrine ORM repos).
     if ctx.lang == "php" and not any("MongoDB" in l for l in ctx.lines):
         return out
+    # Same gate for Go: .Find/.FindOne/... exist on other types too, so
+    # only files importing the mongo-driver are in scope. NOTE: the gate
+    # is file-wide — a .Find on a non-Mongo receiver still fires when
+    # the file imports mongo-driver (issue #157 review #10). Checking
+    # the receiver's type is a separate design decision, not done here.
+    if ctx.lang == "go" and not any("mongo-driver" in l for l in ctx.lines):
+        return out
     for i, line in enumerate(ctx.lines, 1):
         m = re.search(sink, line)
         if not m:
@@ -4701,13 +6495,66 @@ def rule_NOSQL001(ctx):
         args = line[m.start():]
         if ctx.lang == "php":
             args = _PHP_SCALAR_SRC_RE.sub("0", args)
+        checked = args
+        taint_lineno = i
+        if ctx.lang == "go":
+            # The call may span lines and the filter may sit in a
+            # variable: collect the whole call, then check only its
+            # filter argument — a tainted update document or option
+            # must not flag a literal filter. Scalar casts stay silent.
+            args = _go_filter_arg(_go_call_text(ctx, i, m))
+            args = _go_strip_scalar(args)
+            checked = args
         taint_var, taint_src = ctx.flow(args, i)
+        if ctx.lang == "go" and taint_var and not _go_var_in_scope(
+                ctx, taint_var, i):
+            # Taint from a same-named variable in another function (or
+            # an unseeded parameter) is not this sink's data.
+            taint_var = taint_src = None
+        where_hit = "$where" in args
+        if ctx.lang == "go" and not (taint_var or taint_src):
+            # A filter held in a variable (filter := bson.M{...}) is not
+            # tainted: composite literals do not propagate taint (issue
+            # #222). Resolve each identifier in the filter against its
+            # last assignment and check that instead; string literals
+            # are stripped first so a variable name quoted in the
+            # filter cannot match itself. Taint is read as of the
+            # assignment line, not the sink: a variable reassigned to
+            # clean data between the filter build and the sink was
+            # still tainted when the filter was built.
+            for name in re.findall(r"[A-Za-z_]\w*",
+                                   _strip_strings(args)):
+                rhs, assign_lineno = _go_var_rhs(ctx, name, i)
+                if rhs is None:
+                    continue
+                if "$where" in rhs:
+                    where_hit = True
+                checked = _go_strip_scalar(_strip_strings(rhs))
+                taint_var, taint_src = ctx.flow(checked, assign_lineno)
+                if taint_var and not _go_var_in_scope(
+                        ctx, taint_var, assign_lineno):
+                    taint_var = taint_src = None
+                    continue
+                if taint_var or taint_src:
+                    taint_lineno = assign_lineno
+                    break
         if (ctx.lang == "php" and taint_var
                 and _PHP_SCALAR_ONLY_RE.fullmatch(
                     ctx.taint_asof(i).get(taint_var, ""))):
             # $uid = (int)$_GET['id'] carries a scalar, not a structure
             taint_var = taint_src = None
-        if taint_var or taint_src or "$where" in args:
+        if ctx.lang == "go" and taint_var:
+            # n := strconv.Atoi(r.FormValue("n")) carries a scalar, not
+            # a structure — same idea as the PHP check above. Only
+            # suppress when every tainted variable in the checked text
+            # is a scalar cast; a genuinely tainted one keeps the hit.
+            tainted_here = ctx.taint_asof(taint_lineno)
+            mentioned = [v for v in tainted_here if word_in(checked, v)]
+            if mentioned and all(
+                    _GO_SCALAR_ONLY_RE.fullmatch(tainted_here[v] or "")
+                    for v in mentioned):
+                taint_var = taint_src = None
+        if taint_var or taint_src or where_hit:
             out.append(ctx.hit(
                 "NOSQL001", "high", "NoSQL injection (query from input)",
                 i,
@@ -4828,7 +6675,74 @@ def rule_REDIR001(ctx):
 
 _ZIP_GUARD = re.compile(
     r"(commonpath|abspath|is_within|resolve\s*\(\s*\)|startsWith\s*\(|"
-    r"beginPath|canonical)")
+    r"beginPath|canonical|filepath\.Clean|HasPrefix\s*\()")
+
+
+def _zip001_go(ctx):
+    """Go (archive/zip, archive/tar): os.Create / os.OpenFile /
+    os.WriteFile whose path is built from a zip/tar member name
+    (f.Name, hdr.Name, or a variable assigned from one). A guarded
+    extraction (filepath.Clean + destination-prefix check) stays
+    silent — the file-level _ZIP_GUARD check covers it."""
+    raw = "\n".join(ctx.lines)
+    if "archive/zip" not in raw and "archive/tar" not in raw:
+        return []
+    blanked = _go_blank_multiline(raw)
+    code = [_strip_strings(_code_line(line, "go"))
+            for line in blanked.split("\n")]
+    text = "\n".join(code)
+    if _ZIP_GUARD.search(text):
+        return []
+    # Member loop variables: zip `for _, f := range zr.File`, tar
+    # `hdr, err := tr.Next()`.
+    members = set()
+    for m in re.finditer(
+            r"\bfor\s+(?:\w+\s*,\s*)?(\w+)\s*:?=\s*range\s+[\w.]+\.File\b",
+            text):
+        members.add(m.group(1))
+    for m in re.finditer(
+            r"\b(\w+)\s*,\s*\w+\s*:?=\s*\w+\.Next\s*\(", text):
+        members.add(m.group(1))
+    if not members:
+        return []
+    member_pat = re.compile(
+        r"\b(?:" + "|".join(map(re.escape, sorted(members))) + r")\.Name\b")
+    # Variables assigned from a member name, directly or via
+    # filepath.Join (e.g. name := f.Name).
+    tainted = set()
+    for m in re.finditer(r"\b(\w+)\s*:?=\s*([^\n]*)", text):
+        if m.group(1) != "_" and member_pat.search(m.group(2)):
+            tainted.add(m.group(1))
+    sink_pat = re.compile(r"\bos\.(?:Create|OpenFile|WriteFile)\s*\(")
+    out = []
+    for m in sink_pat.finditer(text):
+        args = _jwt_go_call_args(text, m.end() - 1)
+        if not args:
+            continue
+        first = args[0]
+        if member_pat.search(first):
+            hit = True
+        elif tainted and re.search(
+                r"\b(?:" + "|".join(map(re.escape, sorted(tainted)))
+                + r")\b", first):
+            hit = True
+        else:
+            hit = False
+        if hit:
+            line = text.count("\n", 0, m.start()) + 1
+            out.append(ctx.hit(
+                "ZIP001", "high",
+                "Archive extraction without path validation (Zip Slip)",
+                line,
+                "os.Create/os.OpenFile/os.WriteFile writes a zip/tar "
+                "member name verbatim — a crafted entry named "
+                "'../../evil' escapes the destination folder "
+                "(Zip Slip).",
+                "Validate each member: resolve its absolute target "
+                "path with filepath.Clean and require it to stay "
+                "inside the destination directory (strings.HasPrefix "
+                "check) before writing."))
+    return out
 
 
 def rule_ZIP001(ctx):
@@ -4836,6 +6750,8 @@ def rule_ZIP001(ctx):
     text = "\n".join(ctx.lines)
     guarded = _ZIP_GUARD.search(text) is not None
     out = []
+    if ctx.lang == "go":
+        return _zip001_go(ctx)
     if ctx.lang == "py":
         if guarded:
             return out
@@ -4887,9 +6803,63 @@ def rule_ZIP001(ctx):
 # CSRF — cross-site request forgery protection missing (app-level)
 # ---------------------------------------------------------------------------
 
+# App-config heuristics (HDR001/CSRF001) assess a whole served
+# application, so they only run on files that look like an app
+# entrypoint: the app is actually started (.listen() / app.run()), or
+# the file carries a conventional entrypoint name (app/server/index/
+# main/wsgi). A bare Express/Flask snippet or routes file that only
+# creates the app and defines routes is not a served app — firing on
+# it is noise (issue #265: the same findings fired identically on
+# vulnerable and clean Express samples in the benchmark corpus).
+_ENTRYPOINT_STEMS = {"app", "server", "index", "main", "wsgi",
+                     "application", "run"}
+
+
+def _is_app_entrypoint(ctx, start_pat):
+    """True when the file looks like a served app entrypoint."""
+    text = "\n".join(ctx.lines)
+    if re.search(start_pat, text):
+        return True
+    stem = os.path.splitext(os.path.basename(ctx.path or ""))[0].lower()
+    return stem in _ENTRYPOINT_STEMS
+
+
 _CSRF_MARKERS = re.compile(
     r"(?i)(csurf|csrf|xsrf|flask_wtf|validate_on_submit|FlaskForm|"
-    r"csrf_exempt_check|authenticity_token)")
+    r"csrf_exempt_check|authenticity_token|SameSiteStrictMode|"
+    r"SameSite\s*=\s*Strict)")
+
+
+def _go_state_changing_registration(code):
+    """True when a comment-stripped Go line registers a handler that can
+    accept a state-changing request.
+
+    Counts gin/chi method registrations (.POST/.Post/…), chi
+    .Method("POST", …), and bare registrations with no method
+    restriction (http.HandleFunc, mux .HandleFunc/.Handle) — a bare
+    registration accepts POST as well as GET. A registration that is
+    explicitly restricted to a safe method stays silent: a Go 1.22
+    method pattern ("GET /ok") or a mux .Methods("GET") chain.
+    """
+    if re.search(r"\.(POST|PUT|PATCH|DELETE|Post|Put|Patch|Delete)\s*\(",
+                 code):
+        return True
+    m = re.search(
+        r"\.Method(?:Func)?\s*\(\s*\"(POST|PUT|PATCH|DELETE|GET|HEAD|"
+        r"OPTIONS)\"", code)
+    if m:
+        return m.group(1) in ("POST", "PUT", "PATCH", "DELETE")
+    if not re.search(r"\.(?:HandleFunc|Handle)\s*\(", code):
+        return False
+    m = re.search(r"\.Methods\s*\(([^)]*)\)", code)
+    if m:
+        return bool(re.search(r"\"(?:POST|PUT|PATCH|DELETE)\"", m.group(1)))
+    m = re.search(
+        r"\.(?:HandleFunc|Handle)\s*\(\s*\"(GET|POST|PUT|PATCH|DELETE|"
+        r"HEAD|OPTIONS)\b", code)
+    if m:
+        return m.group(1) in ("POST", "PUT", "PATCH", "DELETE")
+    return True
 
 
 def rule_CSRF001(ctx):
@@ -4901,6 +6871,8 @@ def rule_CSRF001(ctx):
     if ctx.lang == "js":
         if not re.search(r"express\s*\(|require\s*\(\s*['\"]express", text):
             return out
+        if not _is_app_entrypoint(ctx, r"\.\s*listen\s*\("):
+            return out
         for i, line in enumerate(ctx.lines, 1):
             if re.search(r"\.(post|put|patch|delete)\s*\(", line):
                 out.append(ctx.hit(
@@ -4910,7 +6882,8 @@ def rule_CSRF001(ctx):
                     "This Express app mutates state on POST/PUT/DELETE "
                     "but no CSRF token middleware (csurf, csrf-csrf, …) "
                     "appears anywhere in the file — a malicious page can "
-                    "ride a logged-in victim's session. (Heuristic.)",
+                    "ride a logged-in victim's session. (Heuristic; "
+                    "only reported for app entrypoints.)",
                     "Add CSRF token middleware for cookie-authenticated "
                     "routes, or use SameSite=Lax/Strict cookies plus "
                     "origin checks."))
@@ -4932,6 +6905,8 @@ def rule_CSRF001(ctx):
             return out
         if not re.search(r"Flask\s*\(", text):
             return out
+        if not _is_app_entrypoint(ctx, r"(?<!subprocess)\.\s*run\s*\("):
+            return out
         for i, line in enumerate(ctx.lines, 1):
             if re.search(r"methods\s*=\s*\[[^\]]*(POST|PUT|PATCH|DELETE)",
                          line) or re.search(r"\.(post|put|delete)\s*\(",
@@ -4943,9 +6918,34 @@ def rule_CSRF001(ctx):
                     "This Flask app accepts state-changing requests but "
                     "no CSRF protection (Flask-WTF CSRFProtect, csrf "
                     "tokens, …) appears anywhere in the file. "
-                    "(Heuristic.)",
+                    "(Heuristic; only reported for app entrypoints.)",
                     "Enable Flask-WTF's CSRFProtect(app) or validate a "
                     "per-session CSRF token on every mutating route."))
+                break
+    elif ctx.lang == "go":
+        if not _is_app_entrypoint(
+                ctx, r"ListenAndServe(TLS)?\s*\(|ServeTLS\s*\(|"
+                r"http\.Server\s*\{"):
+            return out
+        for i, line in enumerate(ctx.lines, 1):
+            if _go_state_changing_registration(_code_line(line, "go")):
+                out.append(ctx.hit(
+                    "CSRF001", "medium",
+                    "State-changing routes, no CSRF protection (Go)",
+                    i,
+                    "This Go service registers state-changing handlers "
+                    "(POST/PUT/DELETE routes, or handlers with no "
+                    "method restriction) but no CSRF defence "
+                    "(gorilla/csrf, a CSRF token check, or "
+                    "SameSite=Strict session cookies) appears anywhere "
+                    "in the file — a malicious page can ride a "
+                    "logged-in victim's session. net/http has no "
+                    "built-in CSRF defence. (Heuristic; only reported "
+                    "for app entrypoints.)",
+                    "Add CSRF token middleware (e.g. gorilla/csrf's "
+                    "csrf.Protect) for cookie-authenticated routes, or "
+                    "use SameSite=Lax/Strict cookies plus origin "
+                    "checks."))
                 break
     return out
 
@@ -5038,6 +7038,10 @@ _REDOS_CONTEXT = {
                      r"\s*\("),
     "go": re.compile(r"regexp\.(Compile|MustCompile)\s*\("),
     "php": re.compile(r"preg_(match|replace|split|grep)\s*\("),
+    "rb": re.compile(r"Regexp\s*\.\s*(?:new|compile)\s*\(|%r\s*[\{\(\[]|"
+                     r"(?:=~|!~|===?|\bwhen\b|\breturn\b|[=(:,;{]|\.\s*"
+                     r"(?:match\??|gsub!?|sub!?|scan|split)\b)\s*\(?\s*/"),
+    "rs": re.compile(r"(?:Regex|RegexBuilder)::new\s*\("),
 }
 
 
@@ -5095,17 +7099,109 @@ def _nested_quantifier(rx):
     return False
 
 
+def _rb_regex_candidates(line):
+    """Pattern text of the Ruby regex literals on a line: /.../ in a
+    position where a regex can start (mirroring the prefix test in
+    _rb_mask_regex_literals), plus the %r{...} / %r(...) / %r[...]
+    and %r<delim> forms. Regexp.new("...") arguments are already
+    covered by _string_literals."""
+    cands = []
+    pairs = {"{": "}", "(": ")", "[": "]", "<": ">"}
+    for m in re.finditer(r"%r\s*(\S)", line):
+        open_ch = m.group(1)
+        start = m.end()
+        if open_ch in pairs:
+            close_ch = pairs[open_ch]
+            depth = 1
+            j = start
+            while j < len(line) and depth:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == open_ch:
+                    depth += 1
+                elif line[j] == close_ch:
+                    depth -= 1
+                j += 1
+            if not depth:
+                cands.append(line[start:j - 1])
+        elif not open_ch.isalnum():
+            j = start
+            while j < len(line):
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == open_ch:
+                    cands.append(line[start:j])
+                    break
+                j += 1
+    i = 0
+    in_str = None
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in "\"'`":
+            in_str = ch
+            i += 1
+            continue
+        if ch != "/":
+            i += 1
+            continue
+        prefix = line[:i].rstrip()
+        can_start = (
+            not prefix
+            or re.search(r"(?:=~|!~|=>|[=(:,;!&|?{\[])\s*$", prefix)
+            or re.search(r"\b(?:if|unless|while|until|when|return|yield|"
+                         r"then|not|and|or)\s*$", prefix)
+            or re.search(r"(?:^|\s)(?:match\??|gsub!?|sub!?|scan|split)"
+                         r"\s*$", prefix))
+        if not can_start:
+            i += 1
+            continue
+        j = i + 1
+        in_class = False
+        while j < len(line):
+            c = line[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "[":
+                in_class = True
+            elif c == "]":
+                in_class = False
+            elif c == "/" and not in_class:
+                break
+            j += 1
+        if j < len(line):
+            cands.append(line[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return cands
+
+
 def rule_REDOS001(ctx):
     """Regex with nested quantifiers (ReDoS)."""
     out = []
     pat = _REDOS_CONTEXT[ctx.lang]
     for i, line in enumerate(ctx.lines, 1):
+        if ctx.lang == "rb":
+            line = _rb_code_line(line)
         if not pat.search(line):
             continue
         candidates = _string_literals(line)
         m = re.search(r"=+\s*/(.+?)/[gimsuy]*", line)
         if m:
             candidates.append(m.group(1))
+        if ctx.lang == "rb":
+            candidates.extend(_rb_regex_candidates(line))
         if any(_nested_quantifier(c) for c in candidates):
             out.append(ctx.hit(
                 "REDOS001", "medium",
@@ -5137,7 +7233,7 @@ _REDOS_PY_FUNCS = r"\bre\.(compile|match|search|fullmatch|findall|sub)"
 
 
 def rule_REDOS002(ctx):
-    """new RegExp() constructed from user input (JS/TS); re.compile() etc. (Python)."""
+    """new RegExp() constructed from user input (JS/TS); re.compile() etc. (Python); regexp.Compile/MustCompile (Go); preg_*() (PHP)."""
     out = []
     if ctx.lang == "py":
         for i, line in enumerate(ctx.lines, 1):
@@ -5188,6 +7284,95 @@ def rule_REDOS002(ctx):
                 "re.escape() before passing it to re.compile() / re.search() "
                 "and friends.",
                 taint=_taint_note(taint_var, taint_src, f"re.{m.group(1)}()")))
+        return out
+    if ctx.lang == "go":
+        # regexp.Compile / regexp.MustCompile built from user input
+        # (issue #299): mirror the Python branch — a literal pattern is
+        # clean, and regexp.QuoteMeta() is the safe idiom (the Go
+        # analogue of re.escape()).
+        for i, line in enumerate(ctx.lines, 1):
+            m = re.search(r"\bregexp\.(Compile|MustCompile)\s*\(", line)
+            if not m:
+                continue
+            args = call_args(line, r"regexp\." + m.group(1))
+            if args is None:
+                continue
+            first = _first_arg(args)
+            if first is None:
+                continue
+            f = first.strip()
+            if not f:
+                continue
+            if is_single_string_literal(f):
+                continue
+            if re.search(r"\bregexp\.QuoteMeta\s*\(", f):
+                continue  # QuoteMeta-wrapped: the safe idiom
+            taint_var, taint_src = ctx.flow(f)
+            dynamic = (
+                taint_var is not None or taint_src is not None
+                or re.search(r"\+\s*['\"`]|['\"`]\s*\+|fmt\.Sprintf\s*\(",
+                             f) is not None
+            )
+            if not dynamic:
+                continue
+            out.append(ctx.hit(
+                "REDOS002", "high", "RegExp built from user input", i,
+                "Building a regular expression out of request data hands the "
+                "attacker control of a program that runs against server-side "
+                "strings: a crafted pattern can cause catastrophic backtracking "
+                "(ReDoS) or match far more than intended.",
+                "Validate the input against an allowlist, or escape it with "
+                "regexp.QuoteMeta() before passing it to regexp.Compile() / "
+                "regexp.MustCompile().",
+                taint=_taint_note(taint_var, taint_src,
+                                 f"regexp.{m.group(1)}()")))
+        return out
+    if ctx.lang == "php":
+        # preg_match / preg_replace / preg_split / preg_grep with a
+        # user-built pattern (issue #301): mirror the Python branch —
+        # a literal pattern is clean, and preg_quote() is the safe
+        # idiom (the PHP analogue of re.escape()).
+        for i, line in enumerate(ctx.lines, 1):
+            m = re.search(r"\bpreg_(match|replace|split|grep)\s*\(", line)
+            if not m:
+                continue
+            args = call_args(line, r"preg_" + m.group(1))
+            if args is None:
+                continue
+            first = _first_arg(args)
+            if first is None:
+                continue
+            f = first.strip()
+            if not f:
+                continue
+            if re.search(r"\bpreg_quote\s*\(", f):
+                continue  # preg_quote-wrapped: the safe idiom
+            # PHP double-quoted strings interpolate $vars, so a
+            # "...$user..." literal is dynamic even though the literal
+            # checks say otherwise (same idiom as rule_XPATH001).
+            php_interp = (f.startswith('"')
+                          and re.search(r"\$[A-Za-z_{]", f) is not None)
+            if not php_interp and is_single_string_literal(f):
+                continue
+            taint_var, taint_src = ctx.flow(f)
+            dynamic = (
+                taint_var is not None or taint_src is not None
+                or php_interp
+                or _PHP_CONCAT_RE.search(f) is not None
+            )
+            if not dynamic:
+                continue
+            out.append(ctx.hit(
+                "REDOS002", "high", "RegExp built from user input", i,
+                "Building a regular expression out of request data hands the "
+                "attacker control of a program that runs against server-side "
+                "strings: a crafted pattern can cause catastrophic backtracking "
+                "(ReDoS) or match far more than intended.",
+                "Validate the input against an allowlist, or escape it with "
+                "preg_quote() before passing it to preg_match() / "
+                "preg_replace() and friends.",
+                taint=_taint_note(taint_var, taint_src,
+                                 f"preg_{m.group(1)}()")))
         return out
     for i, line in enumerate(ctx.lines, 1):
         m = re.search(r"\bnew\s+RegExp\s*\(", line)
@@ -5407,6 +7592,8 @@ def rule_TLS002(ctx):
                r"MaxVersion\s*:\s*tls\.VersionTLS1[01]\b"],
         "php": [r"(?i)\bsslv3\b", r"(?i)\btlsv1\.0\b",
                 r"STREAM_CRYPTO_METHOD_(SSLv|TLSv1_0)"],
+        "rb": [r"ssl_version\s*[:=]\s*:?(?:TLSv1_1|TLSv1|SSLv3|SSLv23)\b",
+               r"ssl_version\s*[:=]\s*['\"](?:TLSv1_1|TLSv1|SSLv3|SSLv23)['\"]"],
     }
     return regex_rule(
         ctx, "TLS002", "medium", "Weak/outdated TLS version allowed", pats,
@@ -5584,14 +7771,56 @@ _LDAP_SINKS = {
     "js": r"\.search\s*\(",
     "py": r"\.(search_s|search_ext_s|search|search_ext)\s*\(",
     "php": r"\bldap_search\s*\(|\bldap_list\s*\(|\bldap_read\s*\(",
+    "rb": r"\.search\s*\(",
 }
 
 # A bare ".search(" only counts as an LDAP sink when the file actually
 # uses an LDAP library (otherwise it matches re.search() and friends).
 _LDAP_GATE = re.compile(
     r"(^\s*import\s+ldap|^\s*from\s+ldap|ldap\.initialize|import\s+ldap3|"
-    r"require\s*\(\s*['\"][^'\"]*ldap|from\s+['\"][^'\"]*ldap)",
+    r"require\s*\(\s*['\"][^'\"]*ldap|from\s+['\"][^'\"]*ldap|"
+    r"require\s+['\"]net/ldap['\"])",
     re.MULTILINE)
+
+
+def _ldap_rb_filter(args):
+    """Value of the `filter:` keyword argument in a Ruby call's args."""
+    for part in _split_top_level_args(args):
+        m = re.match(r"\s*filter\s*:\s*(.+)$", part, re.S)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _ldap001_rb(ctx, gated):
+    """Ruby branch: Net::LDAP#search with a tainted `filter:` argument."""
+    out = []
+    if not gated:
+        return out
+    for i, line in enumerate(ctx.lines, 1):
+        for _m, args in _rb_call_args(ctx, i, r"\.search\b"):
+            fval = _ldap_rb_filter(args)
+            if fval is None:
+                continue  # no filter: kwarg — not an LDAP filter sink
+            if re.search(r"\bNet::LDAP::Filter\.", fval):
+                continue  # library-escaped filter construction: safe
+            taint_var, taint_src = ctx.flow(fval, i)
+            dynamic = (taint_var or taint_src
+                       or _rb_interp_present(fval)
+                       or re.search(r"['\"]\s*\+|\+\s*['\"]", fval))
+            if not dynamic:
+                continue  # fully static filter string: safe
+            out.append(ctx.hit(
+                "LDAP001", "high", "LDAP injection via unescaped input",
+                i,
+                "Building LDAP filters from raw input lets attackers "
+                "inject wildcards and boolean clauses ((|(uid=*))) to "
+                "enumerate the directory or bypass authentication.",
+                "Escape filter values with Net::LDAP::Filter.eq "
+                "(RFC 4515 escaping); never concat raw input into "
+                "a filter.",
+                taint=_taint_note(taint_var, taint_src, "ldap_search")))
+    return out
 
 
 def rule_LDAP001(ctx):
@@ -5601,6 +7830,8 @@ def rule_LDAP001(ctx):
     if not sink:
         return out
     gated = _LDAP_GATE.search("\n".join(ctx.lines)) is not None
+    if ctx.lang == "rb":
+        return _ldap001_rb(ctx, gated)
     for i, line in enumerate(ctx.lines, 1):
         m = re.search(sink, line)
         if not m:
@@ -5770,6 +8001,8 @@ def rule_HDR001(ctx):
     if ctx.lang == "js":
         if not re.search(r"express\s*\(|require\s*\(\s*['\"]express", text):
             return out
+        if not _is_app_entrypoint(ctx, r"\.\s*listen\s*\("):
+            return out
         for i, line in enumerate(ctx.lines, 1):
             if re.search(r"\bexpress\s*\(\s*\)", line):
                 out.append(ctx.hit(
@@ -5778,13 +8011,16 @@ def rule_HDR001(ctx):
                     "No helmet and no manual Content-Security-Policy / "
                     "X-Frame-Options / HSTS headers anywhere in the file "
                     "— the app misses the baseline browser protections "
-                    "against clickjacking and MIME sniffing. (Heuristic.)",
+                    "against clickjacking and MIME sniffing. (Heuristic; "
+                    "only reported for app entrypoints.)",
                     "Add helmet (app.use(helmet())) or set CSP, "
                     "X-Frame-Options, X-Content-Type-Options and HSTS "
                     "headers in middleware."))
                 break
     elif ctx.lang == "py":
         if not re.search(r"Flask\s*\(", text):
+            return out
+        if not _is_app_entrypoint(ctx, r"(?<!subprocess)\.\s*run\s*\("):
             return out
         for i, line in enumerate(ctx.lines, 1):
             if re.search(r"Flask\s*\(", line):
@@ -5794,7 +8030,8 @@ def rule_HDR001(ctx):
                     "No Content-Security-Policy / X-Frame-Options (or "
                     "flask-talisman) anywhere in the file — the app "
                     "misses the baseline browser protections against "
-                    "clickjacking and MIME sniffing. (Heuristic.)",
+                    "clickjacking and MIME sniffing. (Heuristic; only "
+                    "reported for app entrypoints.)",
                     "Add an @app.after_request hook setting CSP, "
                     "X-Frame-Options, X-Content-Type-Options and HSTS — "
                     "or use flask-talisman."))
@@ -5833,6 +8070,239 @@ def rule_HDR001(ctx):
                 "X-Frame-Options, X-Content-Type-Options and HSTS — "
                 "or use github.com/unrolled/secure."))
     return out
+
+
+# ---------------------------------------------------------------------------
+# TMO — Go HTTP server started with no timeouts (Slowloris)
+# ---------------------------------------------------------------------------
+
+# A timeout field on an http.Server literal: ReadHeaderTimeout is the
+# one that stops Slowloris (slow request headers), and ReadTimeout
+# bounds the whole request read, headers included. WriteTimeout only
+# bounds the response write, so on its own it does NOT stop slow
+# request headers — a WriteTimeout-only server still fires. IdleTimeout
+# alone does not help either — it only bounds idle keep-alive
+# connections. A field set to zero (ReadTimeout: 0) means no timeout
+# at all, and a negative value (ReadHeaderTimeout: -1) falls back to
+# ReadTimeout in Go, so it only counts when ReadTimeout is set too.
+_TMO_TIMEOUT_FIELD = re.compile(r"\b(?:ReadHeaderTimeout|ReadTimeout)\s*:")
+_TMO_TIMEOUT_ZERO = re.compile(r"0+(?:\.0+)?(?![0-9.])")
+# A net/http import line (plain, aliased, or dot-imported): an
+# unqualified ListenAndServe is only http's when one is present.
+_TMO_HTTP_IMPORT = re.compile(r'(?m)^\s*(?:import\s+)?(?:[\w.]+\s+)?"net/http"')
+_TMO_LISTEN = re.compile(r"(?<![A-Za-z0-9_])ListenAndServe(TLS)?\s*\(")
+_TMO_SERVE = re.compile(r"(?<![A-Za-z0-9_])Serve(TLS)?\s*\(")
+_TMO_FUNC_DECL = re.compile(
+    r"^\s*func\s+(?:\([^)]*\)\s*)?(?:ListenAndServe|Serve)(?:TLS)?\s*\(")
+_TMO_ASSIGN_TIMEOUT = re.compile(
+    r"(\w+)\.(ReadHeaderTimeout|ReadTimeout)\s*(?<![=!<>])=(?!=)\s*(.*)$")
+_TMO_IMPORT_ALIAS = re.compile(
+    r"(?m)^\s*(?:import\s+)?(?!import\b)(\w+)\s+\"net/http\"")
+
+
+def _tmo_value_counts(value):
+    """True when a timeout value actually sets a deadline.
+
+    Zero (0, 0 * time.Second) means no timeout at all, and a
+    negative value (ReadHeaderTimeout: -1) falls back to ReadTimeout
+    in Go — so neither counts on its own. Anything else (a positive
+    duration, a variable) is treated as a timeout.
+    """
+    value = value.strip()
+    if not value or value.startswith("-"):
+        return False
+    return not _TMO_TIMEOUT_ZERO.match(value)
+
+
+def _tmo_has_timeout(body):
+    """True when the Server literal body sets a non-zero timeout field.
+
+    A field set to zero (ReadTimeout: 0, or 0 * time.Second) means no
+    timeout at all — the same exposure as no field — so it must not
+    silence the rule. A negative field falls back to ReadTimeout,
+    so it only counts when another field sets a real timeout.
+    """
+    for m in _TMO_TIMEOUT_FIELD.finditer(body):
+        if _tmo_value_counts(body[m.end():]):
+            return True
+    return False
+
+
+def _tmo_top_level(inner):
+    """Text of a struct literal with nested { ... } blocks removed.
+
+    A timeout field on a nested struct (e.g. a Handler value) is not
+    the Server's timeout — it must not silence the outer server.
+    """
+    out = []
+    depth = 0
+    for ch in inner:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def rule_TMO001(ctx):
+    """Go HTTP server started with no timeouts (Slowloris)."""
+    raw = "\n".join(ctx.lines)
+    # Blank multi-line /* */ comments and backtick raw strings first:
+    # the per-line // strip and string blanking below cannot see
+    # across lines, so a ListenAndServe named only inside one would
+    # otherwise false-positive.
+    blanked = _go_blank_multiline(raw)  # shared with JWT001 Go
+    code = [_strip_strings(_code_line(line, "go"))
+            for line in blanked.split("\n")]
+    text = "\n".join(code)
+    # The net/http import may be aliased (h "net/http"): the package
+    # qualifier for Server literals follows the alias.
+    alias = "http"
+    am = _TMO_IMPORT_ALIAS.search(blanked)
+    if am:
+        alias = am.group(1)
+    pkg_names = {"http", alias}
+    server_lit = re.compile(r"\b" + re.escape(alias) + r"\.Server\s*\{")
+    server_var = re.compile(
+        r"(\w+)\s*(?::=|=)\s*&?\s*" + re.escape(alias) + r"\.Server\s*\{")
+    # Per-server, not per-file: each http.Server{...} literal is judged
+    # on its own timeout fields, and each ListenAndServe call on its own
+    # server — a configured Server silences only itself, never a
+    # separate bare server in the same file. Only top-level timeout
+    # fields count: one on a nested struct is not the Server's.
+    literals = []
+    for m in server_lit.finditer(text):
+        depth = 0
+        end = None
+        for j in range(m.end() - 1, len(text)):
+            ch = text[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        inner = text[m.end():end] if end is not None else text[m.end():]
+        top = _tmo_top_level(inner)
+        lineno = text.count("\n", 0, m.start()) + 1
+        # The assignment for THIS literal is the one whose `{` is the
+        # literal's own brace: searching from the line start binds a
+        # second literal on the same line to the first assignment.
+        vm = None
+        for cand in server_var.finditer(text[:m.end()]):
+            if cand.end() == m.end():
+                vm = cand
+                break
+        var = vm.group(1) if vm else None
+        literals.append((lineno, var, _tmo_has_timeout(top)))
+    # A zero-value declaration (var srv http.Server) has no literal
+    # braces, so it is not in `literals` — record it as a bare
+    # server variable so Serve on it (or no start call at all)
+    # fires. Skip vars that already have a literal, and skip
+    # declarations with an initializer (var srv http.Server = ...),
+    # which the literal itself covers.
+    lit_vars = {var for _, var, _ in literals if var}
+    var_decl = re.compile(
+        r"\bvar\s+(\w+)\s+\*?\s*" + re.escape(alias)
+        + r"\.Server\b(?!\s*=)")
+    for vm in var_decl.finditer(text):
+        var = vm.group(1)
+        if var in lit_vars:
+            continue
+        literals.append(
+            (text.count("\n", 0, vm.start()) + 1, var, False))
+    literals.sort(key=lambda item: item[0])
+    # A timeout set after the literal (srv.ReadHeaderTimeout = ...)
+    # configures the server too, as long as it precedes the start call
+    # and the value is non-zero. Offsets, not line numbers: an
+    # assignment and the start call can share one line, and only the
+    # assignment's position relative to the call decides.
+    line_offsets = []
+    _pos = 0
+    for _line in code:
+        line_offsets.append(_pos)
+        _pos += len(_line) + 1
+    assign_lines = {}
+    for i, line in enumerate(code, 1):
+        am = _TMO_ASSIGN_TIMEOUT.search(line)
+        if am and _tmo_value_counts(am.group(3)):
+            assign_lines.setdefault(
+                am.group(1), line_offsets[i - 1] + am.start())
+    configured_vars = {var for _, var, ht in literals if ht and var}
+    bare_vars = {var for _, var, ht in literals if not ht and var}
+    # A bare literal with no start call still fires at the literal —
+    # unless its variable got a timeout assignment (it is configured,
+    # just not started in this file).
+    bare_literal_line = next(
+        (lineno for lineno, var, ht in literals
+         if not ht and var not in assign_lines),
+        None)
+
+    def recv_configured(recv, off):
+        if recv in configured_vars:
+            return True
+        first_assign = assign_lines.get(recv)
+        return first_assign is not None and first_assign < off
+
+    def recv_of(line, match):
+        """Receiver word before a call match (None when unqualified)."""
+        rm = re.search(r"(\w+)\.\s*$", line[:match.start()])
+        return rm.group(1) if rm else None
+
+    # An unqualified ListenAndServe is only http's when the file
+    # imports net/http without an alias (a dot-import counts); with
+    # no import — or an aliased import — it is a local helper.
+    plain_http_import = alias == "http" and bool(
+        _TMO_HTTP_IMPORT.search(blanked))
+    # One finding per file, at the server-start line: prefer a bare
+    # ListenAndServe / Serve call, fall back to the bare Server
+    # literal. A call on a configured server's variable stays silent;
+    # a bare `Serve` on an unknown receiver is too generic to blame
+    # (any type can have a Serve method), so only a known bare Server
+    # variable or the net/http package call counts there.
+    target = bare_literal_line
+    for i, line in enumerate(code, 1):
+        # Blank a ListenAndServe/Serve declaration on this line, but
+        # keep scanning the rest of it: a real call after the
+        # declaration (same line, body or semicolon) must still fire.
+        line = _TMO_FUNC_DECL.sub("", line)
+        found = False
+        for lm in _TMO_LISTEN.finditer(line):
+            recv = recv_of(line, lm)
+            if recv is None:
+                if plain_http_import:
+                    found = True
+                    break
+                continue
+            if recv in pkg_names or not recv_configured(
+                    recv, line_offsets[i - 1] + lm.start()):
+                found = True
+                break
+        if not found:
+            for sm in _TMO_SERVE.finditer(line):
+                recv = recv_of(line, sm)
+                if recv is not None and (recv in pkg_names
+                                         or recv in bare_vars):
+                    found = True
+                    break
+        if found:
+            target = i
+            break
+    if target is None:
+        return []
+    return [ctx.hit(
+        "TMO001", "medium",
+        "Go HTTP server with no timeouts (Slowloris)", target,
+        "http.ListenAndServe runs with zero read/write timeouts, so a "
+        "client that dribbles request headers holds a connection "
+        "forever (Slowloris): a handful of slow clients exhausts the "
+        "server. (Heuristic.)",
+        "Serve with an http.Server that sets ReadHeaderTimeout (or "
+        "ReadTimeout), e.g. &http.Server{Addr: addr, "
+        "Handler: h, ReadHeaderTimeout: 5 * time.Second}.")]
 
 
 # ---------------------------------------------------------------------------
@@ -6043,18 +8513,46 @@ def rule_TLS003(ctx):
                r"check_hostname\s*=\s*False"],
         "php": [r"(?i)CURLOPT_SSL_VERIFYHOST\s*,\s*(0|false)\b",
                 r"['\"]verify['\"]\s*=>\s*false"],
+        # Ruby (issue #358): HTTParty/RestClient `verify: false`, Faraday
+        # `ssl: { verify: false }` / `ssl: { verify_mode: VERIFY_NONE }`
+        # and `URI.open` / OpenURI `ssl_verify_mode: VERIFY_NONE`. The
+        # `.verify_mode = VERIFY_NONE` assignment stays TLS001's finding.
+        "rb": [r"verify\s*:\s*false",
+               r"verify_mode\s*:\s*OpenSSL::SSL::VERIFY_NONE\b",
+               r"ssl_verify_mode\s*:\s*OpenSSL::SSL::VERIFY_NONE\b"],
     }
+    why = ("CERT_NONE, unverified SSL contexts, VERIFYHOST=0 and friends "
+           "switch off the check that proves you are talking to the real "
+           "server — every HTTPS call becomes interceptable (MITM), the "
+           "same hole as verify=False.")  # loophalt: skip=TLS001
+    fix = ("Validate certificates: use the default SSL context "
+           "(CERT_REQUIRED + hostname checking), keep VERIFYPEER on and "
+           "VERIFYHOST=2, and never ship NODE_TLS_REJECT_UNAUTHORIZED=0.")
+    if ctx.lang == "rb":
+        # Like TLS001's Ruby branch: match against comment-stripped code
+        # and skip matches inside string literals, so a commented-out or
+        # quoted `verify: false` stays silent.
+        findings = []
+        source = _rb_hash_code(ctx.lines)
+        spans = _rb_string_spans(source)
+        seen_lines = set()
+        for pat in pats["rb"]:
+            for match in re.finditer(pat, source):
+                if any(start <= match.start() < end
+                       for start, end, _interp in spans):
+                    continue
+                line = source.count("\n", 0, match.start()) + 1
+                if line not in seen_lines:
+                    findings.append(ctx.hit(
+                        "TLS003", "high",
+                        "TLS certificate validation disabled (CERT_NONE / unverified)",
+                        line, why, fix))
+                    seen_lines.add(line)
+        return findings
     return regex_rule(
         ctx, "TLS003", "high",
         "TLS certificate validation disabled (CERT_NONE / unverified)",
-        pats,
-        "CERT_NONE, unverified SSL contexts, VERIFYHOST=0 and friends "
-        "switch off the check that proves you are talking to the real "
-        "server — every HTTPS call becomes interceptable (MITM), the "
-        "same hole as verify=False.",  # loophalt: skip=TLS001
-        "Validate certificates: use the default SSL context "
-        "(CERT_REQUIRED + hostname checking), keep VERIFYPEER on and "
-        "VERIFYHOST=2, and never ship NODE_TLS_REJECT_UNAUTHORIZED=0.")
+        pats, why, fix)
 
 
 # ---------------------------------------------------------------------------
@@ -6071,6 +8569,38 @@ def rule_TLS004(ctx):
         "InsecureSkipVerify: true turns off certificate validation, so "
         "any man-in-the-middle can impersonate the server.",
         "Remove InsecureSkipVerify and configure proper root CAs instead.")
+
+
+def rule_TLS005(ctx):
+    """C# TLS certificate validation disabled."""
+    # Comment-stripped lines, so a callback named only in a comment
+    # stays silent (issue #42).
+    pats = [
+        # handler.ServerCertificateCustomValidationCallback = (...) => true;
+        # ServicePointManager.ServerCertificateValidationCallback += (...) => true;
+        r"ServerCertificateCustomValidationCallback[^;\n]{0,200}=>\s*true\b",
+        r"ServerCertificateValidationCallback[^;\n]{0,200}=>\s*true\b",
+        # ... = delegate { return true; } — the pre-lambda spelling.
+        r"ServerCertificateCustomValidationCallback\s*=\s*delegate\s*\{[^}]{0,200}return\s+true\b",
+        # HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+        # accepts any certificate by construction.
+        r"DangerousAcceptAnyServerCertificateValidator\b",
+    ]
+    out = []
+    for i, line in enumerate(ctx.lines, 1):
+        code = _code_line(line, "cs")
+        for pat in pats:
+            if re.search(pat, code):
+                out.append(ctx.hit(
+                    "TLS005", "high",
+                    "C# TLS certificate validation disabled", i,
+                    "Disabling certificate validation opens every HTTPS "
+                    "call to man-in-the-middle interception and credential "
+                    "theft.",
+                    "Keep verification enabled; pin or properly provision "
+                    "CA certs instead of disabling the check."))
+                break  # one finding per line per rule
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -6147,6 +8677,203 @@ def rule_CORS002(ctx):
 # CRLF — HTTP header injection / response splitting
 # ---------------------------------------------------------------------------
 
+_RB_HEREDOC_OPEN = re.compile(
+    r"(?<![\w)\]}])<<(?P<indent>[-~]?)(?P<quote>['\"]?)"
+    r"(?P<marker>[A-Za-z_]\w*)(?P=quote)")
+
+_RB_SHORTHAND_INTERP = re.compile(
+    r"(?<!\\)#(@@?[A-Za-z_]\w*|\$[A-Za-z_]\w*)")
+
+
+def _rb_has_shorthand_interp(text):
+    """True if text holds live Ruby shorthand interpolation (#@var/#$var)."""
+    return _RB_SHORTHAND_INTERP.search(text) is not None
+
+
+def _rb_single_static_string(args):
+    """True if args is exactly one Ruby string/percent literal, static.
+
+    A double-quoted (or bare %() / backtick) literal with no live
+    #{...} or #@... interpolation is a fixed value, as is any
+    single-quoted / %q literal. Concatenation ("a" + x) is not one
+    literal, so it is not static — is_string_literal() is fooled by
+    it (it starts and ends with a quote).
+    """
+    a = args.strip().rstrip(";").strip()
+    spans = _rb_string_spans(a)
+    if len(spans) != 1:
+        return False
+    s, e, interp = spans[0]
+    if s != 0 or e != len(a):
+        return False
+    if not interp:
+        return True
+    inner = a[s:e]
+    return not _rb_has_live_interp(inner) \
+        and not _rb_has_shorthand_interp(inner)
+
+
+def _rb_static_scalar(expr):
+    """True if expr is a fixed Ruby value: static string, number,
+    nil/true/false, or a constant-result ternary (possibly parenthesised)."""
+    e = expr.strip()
+    if not e:
+        return False
+    if _rb_single_static_string(e):
+        return True
+    if re.fullmatch(r"[0-9][0-9_]*(\.[0-9_]+)?", e):
+        return True
+    if e in ("nil", "true", "false"):
+        return True
+    if e.startswith("(") and e.endswith(")"):
+        return _rb_static_scalar(e[1:-1])
+    return _rb_constant_result(e)
+
+
+def _rb_constant_result(args):
+    """True if args is a ternary picking between two fixed values.
+
+    `%w[inline attachment].include?(params[:mode]) ? 'inline'
+    : 'attachment'` always yields a literal, whatever the user sent,
+    so it stays silent — the validation, not the value, is tainted.
+    """
+    a = args.strip().rstrip(";").strip()
+    spans = _rb_string_spans(a)
+    in_span = [False] * len(a)
+    for s, e, _i in spans:
+        for p in range(s, e):
+            in_span[p] = True
+    depth = 0
+    q = None
+    for p, ch in enumerate(a):
+        if in_span[p]:
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "?" and depth == 0 and q is None:
+            # Method names end in '?' too (include?); a ternary '?'
+            # is followed by a value, not '(' or '.' or '::'.
+            nxt = a[p + 1:p + 2]
+            if nxt and nxt not in "(.:":
+                q = p
+        elif ch == ":" and depth == 0 and q is not None \
+                and a[p + 1:p + 2] != ":" and a[p - 1:p] != ":":
+            return _rb_static_scalar(a[q + 1:p]) \
+                and _rb_static_scalar(a[p + 1:])
+    return False
+
+
+def _rb_collect_rhs(code_lines, masked_lines, orig_lines, line_idx, col):
+    """Collect a Ruby assignment RHS starting at (line_idx, col).
+
+    code_lines/masked_lines are parallel (same line count and lengths):
+    code has comments stripped and heredoc bodies masked, masked also
+    blanks string contents but keeps live #{...} code. The RHS runs
+    across continuation lines and heredoc bodies until the expression
+    is complete. Returns (rhs_code, rhs_masked, end_idx).
+    """
+    parts_code = [code_lines[line_idx][col:]]
+    parts_masked = [masked_lines[line_idx][col:]]
+    idx = line_idx
+    while _rb_rhs_incomplete(parts_code, parts_masked, orig_lines,
+                             line_idx):
+        idx += 1
+        if idx >= len(code_lines):
+            break
+        parts_code.append(code_lines[idx])
+        parts_masked.append(masked_lines[idx])
+    return "\n".join(parts_code), "\n".join(parts_masked), idx
+
+
+def _rb_rhs_incomplete(parts_code, parts_masked, orig_lines, start_idx):
+    """True if a collected RHS still runs on (continuation/heredoc).
+
+    parts_code/parts_masked are the RHS lines collected so far, in
+    order, starting at start_idx (0-based) in orig_lines.
+    """
+    text_code = "\n".join(parts_code)
+    if not text_code.strip():
+        return True  # value starts on the next line
+    text_masked = "\n".join(parts_masked)
+    # An open heredoc keeps the value running until its terminator
+    # line (checked against the original lines: the terminator is
+    # blanked in the masked text).
+    pending = []
+    for off, line in enumerate(text_masked.split("\n")):
+        if pending:
+            marker, allow_indent = pending[0]
+            raw = orig_lines[start_idx + off].rstrip("\r\n")
+            term = raw.lstrip(" \t") if allow_indent else raw
+            if term == marker:
+                pending.pop(0)
+            continue
+        for m in _RB_HEREDOC_OPEN.finditer(line):
+            pending.append((m.group("marker"), bool(m.group("indent"))))
+    if pending:
+        return True
+    # Unbalanced brackets (counted on masked text, where string
+    # contents cannot fake one), or a trailing operator/comma, mean
+    # the expression continues on the next line.
+    depth = 0
+    for ch in text_masked:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+    if depth > 0:
+        return True
+    return text_code.strip()[-1] in ",+-*/%&|^?:.\\="
+
+
+def _crlf001_rb(ctx, why, fix):
+    """Ruby response-header assignments (CRLF001).
+
+    Works on masked text — string contents blanked, live #{...} code
+    kept — so a sink named inside a string or a comment is silent and
+    literal text can never taint. The RHS is collected across
+    continuation lines and heredoc bodies before taint is checked, and
+    compound writes (||=, &&=, +=) count as writes.
+    """
+    out = []
+    code = _rb_mask_regex_literals(
+        _rb_mask_heredoc_bodies("\n".join(ctx.lines)))
+    masked = _rb_mask_string_contents(code)
+    code_lines = code.split("\n")
+    masked_lines = masked.split("\n")
+    sink = re.compile(
+        r"(?<![\w.])(?:(?:response|self)\s*\.\s*)?headers\s*\[[^\]]*\]"
+        r"\s*(?:\|\|=|&&=|\+=|=(?![=>~]))")
+    # NOTE: no trailing \s* — in masked text a blanked string is all
+    # spaces, so trailing whitespace would swallow the RHS itself.
+    skip_until = 0
+    for i, mline in enumerate(masked_lines, 1):
+        if i <= skip_until:
+            continue
+        m = sink.search(mline)
+        if not m:
+            continue
+        rhs_code, rhs_masked, end_i = _rb_collect_rhs(
+            code_lines, masked_lines, ctx.lines, i - 1, m.end())
+        skip_until = end_i
+        if _rb_single_static_string(rhs_code) \
+                or _rb_constant_result(rhs_code):
+            continue  # fixed value, or a validated pick of fixed values
+        taint_var, taint_src = ctx.flow(rhs_masked, i)
+        if not (taint_var or taint_src):
+            # "#@path": shorthand interpolation is blanked with the
+            # string it sits in, so check the raw RHS for it.
+            taint_var, taint_src = _rb_interp_flow(ctx, rhs_code, i)
+        if taint_var or taint_src:
+            out.append(ctx.hit(
+                "CRLF001", "medium",
+                "HTTP header injection (value from user input)", i,
+                why, fix,
+                taint=_taint_note(taint_var, taint_src, "header")))
+    return out
+
+
 def rule_CRLF001(ctx):
     """User-influenced value written into a response header."""
     out = []
@@ -6157,6 +8884,8 @@ def rule_CRLF001(ctx):
     fix = ("Strip or reject CR and LF in any value placed in a header, "
            "and validate values against an allowlist where they have a "
            "known shape (ids, tokens, filenames).")
+    if ctx.lang == "rb":
+        return _crlf001_rb(ctx, why, fix)
     for i, line in enumerate(ctx.lines, 1):
         args = None
         if ctx.lang == "js":
@@ -6463,7 +9192,7 @@ def rule_DESER002(ctx):
 
 
 def rule_DESER003(ctx):
-    """Ruby Marshal.load / YAML.load on dynamic data."""
+    """Ruby Marshal.load / YAML.load / Oj.load on dynamic data."""
     out = []
     for i, line in enumerate(ctx.lines, 1):
         # Marshal.load / Marshal.restore: taint-aware, like the DESER001
@@ -6513,6 +9242,83 @@ def rule_DESER003(ctx):
                 "Use YAML.safe_load(), or pass permitted_classes "
                 "explicitly.",
                 taint=_taint_note(taint_var, taint_src, "YAML.load")))
+        # Oj.load / Oj.object_load in :auto / :object mode reconstructs
+        # arbitrary Ruby objects from JSON ^# class tags — the same hole
+        # as Marshal.load. :strict / :compat modes never instantiate
+        # objects, and Oj.strict_load is always safe, so those stay
+        # silent; a literal JSON string is inert.
+        for m, args in _rb_call_args(
+                ctx, i, r"\bOj\.(load|object_load|strict_load)"):
+            name = "Oj." + m.group(1)
+            if m.group(1) == "strict_load":
+                continue
+            if re.search(r"\bmode\s*:\s*:(strict|compat)\b", args):
+                continue  # JSON-compatible modes never revive objects
+            first = _first_arg(args)
+            if not _rb_interp_present(first) \
+                    and _is_constant_payload(first):
+                continue  # Oj.load on a constant string: inert
+            taint_var, taint_src = ctx.flow(first, i)
+            if taint_var or taint_src:
+                out.append(ctx.hit(
+                    "DESER003", "high",
+                    f"{name} on user-controlled input", i,
+                    f"{name} in :auto / :object mode reconstructs "
+                    "arbitrary Ruby objects from JSON ^# class tags — "
+                    "crafted JSON becomes object instantiation.",
+                    "Parse untrusted JSON with Oj.strict_load, or "
+                    "Oj.load with mode: :strict / :compat.",
+                    taint=_taint_note(taint_var, taint_src, name)))
+            else:
+                out.append(ctx.hit(
+                    "DESER003", "medium",
+                    f"{name} on dynamic data", i,
+                    f"{name} in :auto / :object mode reconstructs "
+                    "arbitrary Ruby objects from JSON ^# class tags — "
+                    "code execution if the data is ever attacker-"
+                    "controlled.",
+                    "Parse untrusted JSON with Oj.strict_load, or "
+                    "Oj.load with mode: :strict / :compat."))
+    return out
+
+
+def rule_DESER004(ctx):
+    """C# BinaryFormatter.Deserialize on dynamic data."""
+    out = []
+    # Like DESER001's Java branch: the formatter type must be in the
+    # file, then every .Deserialize() call on it is a sink — the
+    # receiver variable itself carries no type information here.
+    if not any("BinaryFormatter" in l for l in ctx.lines):
+        return out
+    for i, line in enumerate(ctx.lines, 1):
+        code = _code_line(line, "cs")
+        args = call_args(code, r"\.Deserialize")
+        if args is None:
+            continue
+        first = _first_arg(args).strip()
+        if _is_constant_payload(first):
+            continue  # constant stream: inert
+        taint_var, taint_src = ctx.flow(first, i)
+        if taint_var or taint_src:
+            out.append(ctx.hit(
+                "DESER004", "high",
+                "BinaryFormatter.Deserialize on user-controlled input", i,
+                "BinaryFormatter deserialization of attacker-controlled "
+                "bytes is arbitrary code execution — a crafted payload "
+                "runs code during deserialization, before validation "
+                "can happen.",
+                "Never deserialize untrusted data with BinaryFormatter. "
+                "Use System.Text.Json or another safe format instead.",
+                taint=_taint_note(taint_var, taint_src, "Deserialize")))
+        else:
+            out.append(ctx.hit(
+                "DESER004", "medium",
+                "BinaryFormatter.Deserialize on dynamic data", i,
+                "BinaryFormatter deserialization of data of unknown "
+                "origin is arbitrary code execution if the data is ever "
+                "attacker-controlled.",
+                "Never deserialize untrusted data with BinaryFormatter. "
+                "Use System.Text.Json or another safe format instead."))
     return out
 
 
@@ -6713,7 +9519,7 @@ _PROVIDER_TOKEN_RES = [
 def rule_SEC006(ctx):
     """Provider token / credential in a known leaked format."""
     pat = r"(?:%s)" % "|".join(_PROVIDER_TOKEN_RES)
-    pats = {lang: [pat] for lang in ("js", "py", "go", "php", "rb")}
+    pats = {lang: [pat] for lang in ("js", "py", "go", "php", "rb", "cs", "rs")}
 
     def exclude(line):
         # Documentation placeholders are the top false-positive source
@@ -6748,6 +9554,7 @@ def rule_PERM001(ctx):
         "php": [r"\bchmod\s*\([^)]*0?(?:777|666)\b"],
         "rb": [r"\bFile\.chmod\s*\([^)]*0?(?:777|666)\b",
                r"\bchmod\s*\([^)]*0?(?:777|666)\b"],
+        "rs": [r"\bset_mode\s*\(\s*0o?(?:777|666)\b"],
     }
     return regex_rule(
         ctx, "PERM001", "medium",
@@ -6774,6 +9581,7 @@ def rule_BIND001(ctx):
         "php": [r"""(?i)\bstream_socket_server\s*\(\s*['"]tcp://0\.0\.0\.0"""],
         "rb": [r"""(?i)\b:Host\s*=>\s*['"]0\.0\.0\.0['"]""",
                r"""(?i)\bhost:\s*['"]0\.0\.0\.0['"]"""],
+        "rs": [r"""(?i)(?:\.|::)bind\s*\(\s*["']0\.0\.0\.0:"""],
     }
     return regex_rule(
         ctx, "BIND001", "medium",
@@ -6836,6 +9644,60 @@ def rule_TIMEOUT001(ctx):
             "default is no timeout at all.",
             "Pass an explicit timeout, e.g. timeout=(3.05, 10) for "
             "connect/read, sized to the slowest legitimate response."))
+    return out
+
+
+# DOS001 — unbounded request-body read in Go (issue #368).
+#
+# Receiver shapes mirror the Go taint-source table above
+# (io.ReadAll(r.Body) is already a source); the guard spellings are
+# the two safe idioms the issue names. A body reassigned to a bounded
+# reader earlier in the file (r.Body = http.MaxBytesReader(...)) counts
+# as guarded for that receiver too.
+_DOS001_BODY = re.compile(
+    r"(?:(?:r|req)\.Body|(?:c|ctx)\.Request\.Body)\b")
+_DOS001_GUARD = re.compile(r"(?:MaxBytesReader|LimitReader)\s*\(")
+
+
+def rule_DOS001(ctx):
+    """Go io.ReadAll on a request body with no size limit."""
+    out = []
+    if ctx.lang != "go":
+        return out
+    why = ("io.ReadAll(r.Body) reads the entire request body into "
+           "memory with no size limit — one oversized request can "
+           "exhaust server memory (CWE-400, uncontrolled resource "
+           "consumption).")
+    fix = ("Bound the read: wrap the body in "
+           "http.MaxBytesReader(w, r.Body, n) or "
+           "io.LimitReader(r.Body, n) before reading it.")
+    # Receivers reassigned to a bounded reader earlier in the file.
+    guarded_receivers = set()
+    for line in ctx.lines:
+        m = re.search(
+            r"(?P<recv>(?:(?:r|req)\.Body|(?:c|ctx)\.Request\.Body))"
+            r"\s*=\s*(?:http\.MaxBytesReader|io\.LimitReader)\s*\(",
+            line)
+        if m:
+            guarded_receivers.add(m.group("recv"))
+    for i, line in enumerate(ctx.lines, 1):
+        if not re.search(r"(?<![A-Za-z0-9_])(?:io|ioutil)\.ReadAll\s*\(",
+                         line):
+            continue
+        args = call_args(line, r"(?:io|ioutil)\.ReadAll")
+        if not args:
+            continue  # call spans lines; a line scanner cannot judge it
+        recv = _DOS001_BODY.search(args)
+        if not recv:
+            continue  # not a request body (e.g. ReadAll of a file)
+        if _DOS001_GUARD.search(args):
+            continue  # bounded inline: MaxBytesReader/LimitReader wrap
+        if recv.group(0) in guarded_receivers:
+            continue  # body reassigned to a bounded reader above
+        out.append(ctx.hit(
+            "DOS001", "medium",
+            "unbounded request-body read (io.ReadAll on r.Body)", i,
+            why, fix))
     return out
 
 
@@ -7322,6 +10184,34 @@ def rule_XSS007(ctx):
         "sanitize() and an allowlist instead of marking it safe.")
 
 
+def rule_XSS008(ctx):
+    """C# Response.Write / WriteAsync of unencoded user input."""
+    out = []
+    for i, line in enumerate(ctx.lines, 1):
+        code = _code_line(line, "cs")
+        args = call_args(code, r"Response\.Write(?:Async)?")
+        if args is None or is_string_literal(args.strip()):
+            continue
+        if re.search(r"\b(HtmlEncode|HtmlEncoder)\b", args):
+            continue  # encoded: safe (XSS004's htmlspecialchars precedent)
+        taint_var, taint_src = ctx.flow(args, i)
+        dynamic = (_cs_interp_present(args)
+                   or re.search(r'"\s*\+\s*|\+\s*"', args) is not None
+                   or _first_arg(args).strip() in ctx.formatted_at(i))
+        if taint_var or taint_src or dynamic:
+            out.append(ctx.hit(
+                "XSS008", "high", "Unencoded user input via Response.Write (C#)",
+                i,
+                "Response.Write sends the value to the browser without "
+                "HTML-encoding it — user input renders as live markup "
+                "(reflected XSS: session theft, defacement, malware).",
+                "HTML-encode the value (HttpUtility.HtmlEncode / "
+                "HtmlEncoder.Default.Encode) or render it through a "
+                "Razor view, which encodes by default.",
+                taint=_taint_note(taint_var, taint_src, "Response.Write")))
+    return out
+
+
 def rule_LS001(ctx):
     """Tokens/secrets stored in localStorage/sessionStorage."""
     pats = {"js": [
@@ -7404,22 +10294,24 @@ def rule_EXTRACT001(ctx):
 
 
 # ---------------------------------------------------------------------------
-# Rule registry — 100 rules
+# Rule registry — 112 rules
 
 # ---------------------------------------------------------------------------
 
 RULES = [
     # id,       languages,        check function
-    ("SEC001", ("js", "py", "go", "php"), rule_SEC001),
-    ("SEC002", ("js", "py", "go", "php"), rule_SEC002),
-    ("SEC003", ("js", "py", "go", "php"), rule_SEC003),
-    ("SEC004", ("js", "py", "go", "php"), rule_SEC004),
-    ("SEC005", ("js", "py", "go", "php"), rule_SEC005),
+    ("SEC001", ("js", "py", "go", "php", "cs", "rs", "rb"), rule_SEC001),
+    ("SEC002", ("js", "py", "go", "php", "cs", "rs", "rb"), rule_SEC002),
+    ("SEC003", ("js", "py", "go", "php", "cs", "rs", "rb"), rule_SEC003),
+    ("SEC004", ("js", "py", "go", "php", "cs", "rs", "rb"), rule_SEC004),
+    ("SEC005", ("js", "py", "go", "php", "cs", "rs", "rb"), rule_SEC005),
     ("SQLI001", ("js",), _sqli_js),
     ("SQLI002", ("py",), _sqli_py),
     ("SQLI003", ("go",), _sqli_go),
     ("SQLI004", ("php",), _sqli_php),
     ("SQLI005", ("rb",), _sqli_rb),
+    ("SQLI006", ("cs",), _sqli_cs),
+    ("SQLI007", ("rs",), _sqli_rs),
     ("XSS001", ("js",), rule_XSS001),
     ("XSS002", ("js",), rule_XSS002),
     ("XSS003", ("js",), rule_XSS003),
@@ -7429,51 +10321,57 @@ RULES = [
     ("CMD003", ("go",), rule_CMD003),
     ("CMD004", ("php",), rule_CMD004),
     ("CMD005", ("rb",), rule_CMD005),
-    ("PATH001", ("js", "py", "go", "php"), rule_PATH001),
-    ("PATH002", ("js", "py", "go", "php"), rule_PATH002),
+    ("CMD006", ("cs",), rule_CMD006),
+    ("CMD007", ("rs",), rule_CMD007),
+    ("PATH001", ("js", "py", "go", "php", "rb", "rs"), rule_PATH001),
+    ("PATH002", ("js", "py", "go", "php", "rs"), rule_PATH002),
     ("PATH003", ("py",), rule_PATH003),
     ("RAND001", ("js",), rule_RAND001),
     ("RAND002", ("py",), rule_RAND002),
     ("RAND003", ("go",), rule_RAND003),
-    ("CRY001", ("js", "py", "go", "php", "rb"), rule_CRY001),
-    ("CRY002", ("js", "py", "go", "php", "rb"), rule_CRY002),
-    ("CRY003", ("js", "py", "go", "php"), rule_CRY003),
+    ("CRY001", ("js", "py", "go", "php", "rb", "cs", "rs"), rule_CRY001),
+    ("CRY002", ("js", "py", "go", "php", "rb", "cs", "rs"), rule_CRY002),
+    ("CRY006", ("js", "py", "go", "php", "rb", "cs", "rs"), rule_CRY006),
+    ("CRY003", ("js", "py", "go", "php", "cs"), rule_CRY003),
     ("CRY004", ("js", "py", "go", "php"), rule_CRY004),
     ("EVAL001", ("js", "py", "go", "php"), rule_EVAL001),
     ("EVAL002", ("js",), rule_EVAL002),
     ("EVAL003", ("php",), rule_EVAL003),
     ("EVAL004", ("rb",), rule_EVAL004),
+    ("EVAL005", ("js",), rule_EVAL005),
+    ("EVAL006", ("py",), rule_EVAL006),
     ("SSRF001", ("js", "py", "go", "php"), rule_SSRF001),
     ("AUTH001", ("js", "py", "go"), rule_AUTH001),
     ("CORS001", ("js", "py", "go", "php"), rule_CORS001),
     ("JWT001", ("js", "py", "php", "go"), rule_JWT001),
-    ("TLS001", ("js", "py", "php", "rb"), rule_TLS001),
-    ("DBG001", ("js", "py", "php"), rule_DBG001),
-    ("ERR001", ("js", "py", "go", "php"), rule_ERR001),
+    ("TLS001", ("js", "py", "php", "rb", "rs"), rule_TLS001),
+    ("DBG001", ("js", "py", "go", "php"), rule_DBG001),
+    ("ERR001", ("js", "py", "go", "php", "rb"), rule_ERR001),
     ("PROTO001", ("js",), rule_PROTO001),
     ("DESER001", ("js", "py", "php"), rule_DESER001),
-    ("NOSQL001", ("js", "py", "php"), rule_NOSQL001),
+    ("NOSQL001", ("js", "py", "php", "go"), rule_NOSQL001),
     ("XXE001", ("py", "php"), rule_XXE001),
     ("REDIR001", ("js", "py", "go", "php", "rb"), rule_REDIR001),
-    ("ZIP001", ("js", "py", "php"), rule_ZIP001),
-    ("CSRF001", ("js", "py"), rule_CSRF001),
+    ("ZIP001", ("js", "py", "php", "go"), rule_ZIP001),
+    ("CSRF001", ("js", "py", "go"), rule_CSRF001),
     ("UPL001", ("js", "py", "php", "go"), rule_UPL001),
-    ("REDOS001", ("js", "py", "go", "php"), rule_REDOS001),
-    ("REDOS002", ("js", "py"), rule_REDOS002),
+    ("REDOS001", ("js", "py", "go", "php", "rb", "rs"), rule_REDOS001),
+    ("REDOS002", ("js", "py", "go", "php"), rule_REDOS002),
     ("JWT002", ("js", "py", "php", "go", "rb"), rule_JWT002),
-    ("TLS002", ("js", "py", "go", "php"), rule_TLS002),
+    ("TLS002", ("js", "py", "go", "php", "rb"), rule_TLS002),
     ("CRY005", ("js", "py", "php", "go"), rule_CRY005),
     ("LOG001", ("js", "py", "go", "php"), rule_LOG001),
-    ("LDAP001", ("js", "py", "php"), rule_LDAP001),
+    ("LDAP001", ("js", "py", "php", "rb"), rule_LDAP001),
     ("HDR001", ("js", "py", "go"), rule_HDR001),
     ("SSTI001", ("js", "py", "go", "php"), rule_SSTI001),
     ("COOKIE001", ("js", "py", "php"), rule_COOKIE001),
     ("RAND004", ("php",), rule_RAND004),
     ("RAND005", ("rb",), rule_RAND005),
-    ("TLS003", ("js", "py", "php"), rule_TLS003),
+    ("TLS003", ("js", "py", "php", "rb"), rule_TLS003),
     ("TLS004", ("go",), rule_TLS004),
+    ("TLS005", ("cs",), rule_TLS005),
     ("CORS002", ("js", "py", "go", "php"), rule_CORS002),
-    ("CRLF001", ("js", "py", "php"), rule_CRLF001),
+    ("CRLF001", ("js", "py", "php", "rb"), rule_CRLF001),
     ("CMP001", ("js", "py", "go", "php"), rule_CMP001),
     ("REDIR002", ("js",), rule_REDIR002),
     ("XXE002", ("js",), rule_XXE002),
@@ -7481,13 +10379,15 @@ RULES = [
     ("DESER002", ("js", "py"), rule_DESER002),
     ("XSS006", ("py",), rule_XSS006),
     ("DESER003", ("rb",), rule_DESER003),
+    ("DESER004", ("cs",), rule_DESER004),
     ("MASS001", ("rb",), rule_MASS001),
     ("DISP001", ("rb",), rule_DISP001),
-    ("SEC006", ("js", "py", "go", "php", "rb"), rule_SEC006),
-    ("PERM001", ("js", "py", "go", "php", "rb"), rule_PERM001),
-    ("BIND001", ("js", "py", "go", "php", "rb"), rule_BIND001),
+    ("SEC006", ("js", "py", "go", "php", "rb", "cs", "rs"), rule_SEC006),
+    ("PERM001", ("js", "py", "go", "php", "rb", "rs"), rule_PERM001),
+    ("BIND001", ("js", "py", "go", "php", "rb", "rs"), rule_BIND001),
     ("SSH001", ("js", "py", "go", "php", "rb"), rule_SSH001),
     ("TIMEOUT001", ("py",), rule_TIMEOUT001),
+    ("DOS001", ("go",), rule_DOS001),
     ("EXC001", ("py", "js", "php"), rule_EXC001),
     ("ASSERT001", ("py",), rule_ASSERT001),
     ("CLEAR001", ("js", "py", "go", "php", "rb"), rule_CLEAR001),
@@ -7496,7 +10396,9 @@ RULES = [
     ("DOCK003", ("docker",), rule_DOCK003),
     ("DOCK004", ("docker",), rule_DOCK004),
     ("DOCK005", ("docker",), rule_DOCK005),
+    ("TMO001", ("go",), rule_TMO001),
     ("XSS007", ("rb",), rule_XSS007),
+    ("XSS008", ("cs",), rule_XSS008),
     ("LS001", ("js",), rule_LS001),
     ("MSG001", ("js",), rule_MSG001),
     ("PPROF001", ("go",), rule_PPROF001),
@@ -7535,6 +10437,10 @@ RULE_CWE = {
     # with no timeout (CWE-400); swallowed exception (CWE-703).
     "PERM001": "CWE-732", "BIND001": "CWE-200", "SSH001": "CWE-295",
     "TIMEOUT001": "CWE-400", "EXC001": "CWE-703",
+    # Unbounded request-body read (CWE-400).
+    "DOS001": "CWE-400",
+    # Go HTTP server with no timeouts (CWE-400).
+    "TMO001": "CWE-400",
     # assert as validation (CWE-617); cleartext protocols (CWE-319);
     # Dockerfile: root user (CWE-250), unpinned/remote content (CWE-829),
     # baked-in secrets (CWE-798).
@@ -7555,13 +10461,14 @@ RULE_CWE = {
     "KUB003": "CWE-200", "KUB004": "CWE-829",
     # SQL injection (CWE-89).
     "SQLI001": "CWE-89", "SQLI002": "CWE-89", "SQLI003": "CWE-89",
-    "SQLI004": "CWE-89", "SQLI005": "CWE-89",
+    "SQLI004": "CWE-89", "SQLI005": "CWE-89", "SQLI006": "CWE-89", "SQLI007": "CWE-89",
     # Cross-site scripting (CWE-79).
     "XSS001": "CWE-79", "XSS002": "CWE-79", "XSS003": "CWE-79",
     "XSS004": "CWE-79", "XSS005": "CWE-79", "XSS006": "CWE-79",
+    "XSS008": "CWE-79",
     # OS command injection (CWE-78).
     "CMD001": "CWE-78", "CMD002": "CWE-78", "CMD003": "CWE-78",
-    "CMD004": "CWE-78", "CMD005": "CWE-78",
+    "CMD004": "CWE-78", "CMD005": "CWE-78", "CMD006": "CWE-78", "CMD007": "CWE-78",
     # Path traversal / Zip Slip (CWE-22).
     "PATH001": "CWE-22", "PATH002": "CWE-22", "ZIP001": "CWE-22",
     # Predictable temporary file (CWE-377; merged into main after the
@@ -7572,11 +10479,11 @@ RULE_CWE = {
     "RAND004": "CWE-338", "RAND005": "CWE-338",
     # Weak / broken crypto (CWE-327); hardcoded IV (CWE-329);
     # password hashing (CWE-916).
-    "CRY001": "CWE-916", "CRY002": "CWE-916", "CRY003": "CWE-327",
+    "CRY001": "CWE-916", "CRY002": "CWE-916", "CRY006": "CWE-916", "CRY003": "CWE-327",
     "CRY004": "CWE-329", "CRY005": "CWE-327",
     # Code / eval injection (CWE-95); PHP external variable
     # modification (CWE-473); template injection (CWE-1336).
-    "EVAL001": "CWE-95", "EVAL002": "CWE-95", "EVAL003": "CWE-473", "EVAL004": "CWE-95", "SSTI001": "CWE-1336",
+    "EVAL001": "CWE-95", "EVAL002": "CWE-95", "EVAL003": "CWE-473", "EVAL004": "CWE-95", "EVAL005": "CWE-95", "EVAL006": "CWE-706", "SSTI001": "CWE-1336",
     "SSRF001": "CWE-918",
     "AUTH001": "CWE-306",
     "CORS001": "CWE-942", "CORS002": "CWE-942",
@@ -7584,11 +10491,12 @@ RULE_CWE = {
     "JWT001": "CWE-347", "JWT002": "CWE-347",
     # TLS: certificate validation (CWE-295), weak protocol (CWE-327).
     "TLS001": "CWE-295", "TLS002": "CWE-327", "TLS003": "CWE-295",
-    "TLS004": "CWE-295",
+    "TLS004": "CWE-295", "TLS005": "CWE-295",
     "DBG001": "CWE-489",
     "ERR001": "CWE-209",
     "PROTO001": "CWE-1321",
     "DESER001": "CWE-502", "DESER002": "CWE-502", "DESER003": "CWE-502",
+    "DESER004": "CWE-502",
     # Mass assignment (CWE-915).
     "MASS001": "CWE-915",
     # Unsafe reflection: externally-controlled input selecting
@@ -7626,6 +10534,7 @@ _CWE_NAMES = {
     "CWE-707": "Improper Neutralization",
     "CWE-922": "Insecure Storage of Sensitive Information",
     "CWE-703": "Improper Check or Handling of Exceptional Conditions",
+    "CWE-706": "Use of Incorrectly-Resolved Name or Reference",
     "CWE-732": "Incorrect Permission Assignment for Critical Resource",
     "CWE-829": "Inclusion of Functionality from Untrusted Control "
                "Sphere",
@@ -7954,7 +10863,7 @@ def _load_all_rule_meta():
     order. The rule functions stay the single source of truth — the
     literals are re-read from this file's AST — but the file is parsed
     a single time and the result cached, so emitting SARIF (which needs
-    all 100 rules, fired or not) stays fast. Returns {} when the file
+    all 112 rules, fired or not) stays fast. Returns {} when the file
     cannot be read.
     """
     global _ALL_RULE_META
@@ -8088,8 +10997,8 @@ def explain_rule(rule_id, custom_rules=None):
 def rule_catalogue_entry(rule_id):
     """One machine-readable catalogue entry for a rule ID (issue #149).
 
-    The five fields `scan --rules --json` emits, taken from the same
-    source `--explain` uses: id, languages, severity and title (the
+    The six fields `scan --rules --json` emits, taken from the same
+    source `--explain` uses: id, languages, severity, title and cwe (the
     first variant's, matching get_rule_info) and help_uri. Returns
     None when the ID is unknown or the rule has no metadata.
     """
@@ -8100,6 +11009,7 @@ def rule_catalogue_entry(rule_id):
             "languages": info["languages"],
             "severity": info["severity"],
             "title": info["variants"][0]["title"],
+            "cwe": rule_cwe(info["id"]),
             "help_uri": rule_help_uri(info["id"])}
 
 
@@ -8293,22 +11203,28 @@ def load_config(explicit_path, root):
               file=sys.stderr)
     elif isinstance(data.get("exclude"), list):
         cfg["exclude"] = [str(x) for x in data["exclude"]]
+    # Both disable and severity can name custom rules (issue #25).
+    cfg["custom_rules"] = _load_custom_rules(data, path)
+    known = {r for r, _, _ in RULES} | \
+        {r["id"] for r in cfg["custom_rules"]}
     if "disable" in data and not isinstance(data["disable"], list):
         print(f"loophalt: warning: config {path}: ignoring invalid "
               f"disable {data['disable']!r} (expected a list)",
               file=sys.stderr)
     elif isinstance(data.get("disable"), list):
-        cfg["disable"] = {str(x).upper() for x in data["disable"]}
-    # Load custom rules before the severity block: an override may
-    # target a custom id, and it is not an "unknown rule" (issue #25).
-    cfg["custom_rules"] = _load_custom_rules(data, path)
+        for rid in data["disable"]:
+            rule = str(rid).upper()
+            if rule in known:
+                cfg["disable"].add(rule)
+            else:
+                escaped = rule.encode("unicode_escape").decode("ascii")
+                print(f"loophalt: warning: config {path}: ignoring "
+                      f"unknown rule {escaped} in disable", file=sys.stderr)
     if "severity" in data and not isinstance(data["severity"], dict):
         print(f"loophalt: warning: config {path}: ignoring invalid "
               f"severity {data['severity']!r} (expected an object)",
               file=sys.stderr)
     elif isinstance(data.get("severity"), dict):
-        known = {r for r, _, _ in RULES} | \
-            {r["id"] for r in cfg["custom_rules"]}
         for rid, level in data["severity"].items():
             rule = str(rid).upper()
             norm = str(level).strip().lower()
@@ -8437,13 +11353,46 @@ def _negation_may_match(rel, patterns):
     return False
 
 
+def _dir_identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _is_excluded_dir(name, path, excluded):
+    if name in excluded:
+        return True
+    # A symlink must not smuggle an excluded directory in under a
+    # harmless-looking name.
+    return os.path.basename(os.path.realpath(path)) in excluded
+
+
 def _count_scannable(path):
     """Count scannable source files under a directory (for the
     ignored tally when an ignored directory is pruned from the walk)."""
     n = 0
-    for _dirpath, _dirnames, filenames in os.walk(path):
-        for fn in filenames:
-            if detect_lang(os.path.join(_dirpath, fn)):
+    root_id = _dir_identity(path)
+    stack = [(path, (root_id,) if root_id else ())]
+    while stack:
+        dirpath, ancestors = stack.pop()
+        try:
+            entries = list(os.scandir(dirpath))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                identity = _dir_identity(entry.path)
+                if identity is not None and identity in ancestors:
+                    continue
+                stack.append((entry.path,
+                              ancestors + ((identity,) if identity else ())))
+            elif detect_lang(entry.path):
                 n += 1
     return n
 
@@ -8538,6 +11487,17 @@ def scan_file(path, config=None, max_size_kb=None):
         lines = read_text(path).splitlines()
     except OSError:
         return []
+    return scan_lines(path, lang, lines, config)
+
+
+def scan_lines(path, lang, lines, config=None):
+    """Scan already-read `lines` as `lang`, reported under `path`.
+
+    The shared core of scan_file() and the stdin scan (issue #143):
+    the same rules, custom rules, config severity overrides and inline
+    suppressions run over in-memory lines as over a file's lines, so a
+    piped snippet behaves exactly like a file scan.
+    """
     disabled = config.get("disable", ()) if config else ()
     overrides = config.get("severity", {}) if config else {}
     ctx = Ctx(path, lang, lines)
@@ -8615,25 +11575,44 @@ def iter_source_files(root, excludes, ignore_patterns=None, stats=None):
                 elif stats is not None:
                     stats["ignored"] += 1
         return
-    for dirpath, dirnames, filenames in os.walk(root):
+    root_id = _dir_identity(root)
+    stack = [(root, (root_id,) if root_id else ())]
+    while stack:
+        dirpath, ancestors = stack.pop()
+        try:
+            entries = list(os.scandir(dirpath))
+        except OSError:
+            continue
         rel_dir = os.path.relpath(dirpath, root)
-        keep = []
-        for d in dirnames:
+        child_dirs = []
+        filenames = []
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                child_dirs.append(entry)
+            else:
+                filenames.append(entry.name)
+        for entry in reversed(child_dirs):
+            d = entry.name
+            child = entry.path
             rel = d if rel_dir == "." else rel_dir + "/" + d
-            if d in excluded or d.startswith("."):
+            if _is_excluded_dir(d, child, excluded):
                 continue
             if ignore_patterns and ignore_match(rel, ignore_patterns):
-                if _negation_may_match(rel, ignore_patterns):
-                    # a negated file may live under this directory:
-                    # walk it and let the per-file check decide
-                    keep.append(d)
+                if not _negation_may_match(rel, ignore_patterns):
+                    if stats is not None:
+                        stats["ignored"] += _count_scannable(child)
                     continue
-                if stats is not None:
-                    stats["ignored"] += _count_scannable(
-                        os.path.join(dirpath, d))
+                # a negated file may live under this directory:
+                # walk it and let the per-file check decide
+            identity = _dir_identity(child)
+            if identity is not None and identity in ancestors:
                 continue
-            keep.append(d)
-        dirnames[:] = keep
+            stack.append((child,
+                          ancestors + ((identity,) if identity else ())))
         for fn in filenames:
             p = os.path.join(dirpath, fn)
             if not detect_lang(p):
@@ -8672,9 +11651,16 @@ def _finding_from_dict(d):
                         and isinstance(hop.get("step"), str):
                     hops.append((hop["line"], hop["step"]))
             trace = hops or None
+        # Restore the sink-call identity (issue #386) so findings
+        # rebuilt from a cache entry dedupe exactly like fresh ones;
+        # anything but a string falls back to None, so a tampered
+        # cache cannot inject a bogus identity.
+        call = d.get("call")
+        if not isinstance(call, str):
+            call = None
         return Finding(d["rule_id"], d["severity"], d["title"], d["path"],
                        d["line"], d["snippet"], d["why"], d["fix"],
-                       d.get("taint_flow"), cwe=cwe, trace=trace)
+                       d.get("taint_flow"), cwe=cwe, trace=trace, call=call)
     except (KeyError, TypeError):
         return None
 
@@ -8763,11 +11749,17 @@ def _dedupe_findings(findings):
 
     Two rules — or a pattern check and a taint check inside one rule —
     can flag the same construct, so the same finding may be emitted
-    twice. The key is (path, line, rule_id, title, snippet, taint):
-    identical findings collapse to one, while two genuinely different
-    messages from the same rule on the same line are kept. Baseline
-    keys are (rule_id, path, snippet), so non-duplicate findings keep
-    exactly the same keys as before.
+    twice. The key is (path, line, rule_id, title, snippet, taint, cwe,
+    call): identical findings collapse to one, while two genuinely
+    different messages from the same rule on the same line are kept —
+    including one rule reporting distinct weaknesses on one line
+    (CRY004: a CBC IV is CWE-329, a GCM nonce is CWE-323) and two
+    distinct same-line sinks with the same taint note (issue #386:
+    ``os.system(a); os.system("echo " + a)`` is two findings, while
+    ``os.system(a); os.system(a)`` still collapses to one — the call
+    is None for every other rule, so their dedupe is unchanged).
+    Baseline keys are (rule_id, path, snippet), so non-duplicate
+    findings keep exactly the same keys as before.
     """
     seen = {}
     deduped = []
@@ -8777,7 +11769,7 @@ def _dedupe_findings(findings):
         # and the absolute path match. Symlinks are not resolved: a file
         # and a symlink to it in one root stay distinct, as before.
         key = (os.path.abspath(f.path), f.line, f.rule_id, f.title,
-               f.snippet, f.taint)
+               f.snippet, f.taint, f.cwe, f.call)
         if key in seen:
             # Issue #198: keep the threshold severity in sync with the
             # displayed severity. The copy kept is the first occurrence,
@@ -9122,7 +12114,15 @@ def print_annotations(findings, min_sev="medium"):
 # ---------------------------------------------------------------------------
 
 def write_json(findings, out_path, ignored=0, cached=0, skipped=0,
-               rule_errors=0):
+               rule_errors=0, files_scanned=0):
+    """Write findings and scan counters, including summary.files_scanned.
+
+    files_scanned is the scanner's admitted-file count: it excludes
+    ignored/excluded, binary and oversized files, but includes cache
+    hits. Overlapping roots reuse the existing scanner's counting
+    policy; a file reused under the same config is not counted again.
+    The CLI passes the same counter its zero-file warning reads.
+    """
     data = {
         "tool": "loophalt",
         "version": VERSION,
@@ -9136,6 +12136,7 @@ def write_json(findings, out_path, ignored=0, cached=0, skipped=0,
     data["summary"]["cached"] = cached
     data["summary"]["skipped"] = skipped
     data["summary"]["rule_errors"] = rule_errors
+    data["summary"]["files_scanned"] = files_scanned
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     return out_path
@@ -9201,7 +12202,10 @@ def write_sarif(findings, out_path, custom_rules=None):
             }]
         rules.append(entry)
     for rule in custom_rules or []:
-        entry = {"id": rule["id"], "helpUri": rule_help_uri(rule["id"]),
+        # Custom rules have no README anchor, so a helpUri would
+        # point at a dead fragment (issue #379); SARIF allows a rule
+        # object without one, so omit it rather than link nowhere.
+        entry = {"id": rule["id"],
                  "name": rule["title"],
                  "shortDescription": {"text": rule["title"]},
                  "defaultConfiguration": {
@@ -9417,11 +12421,44 @@ def _gitlab_vuln_id(f):
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+def _gitlab_vuln_ids(findings):
+    """One unique vulnerability id per finding, in findings order.
+
+    The schema requires each vulnerability `id` to be unique within
+    the report, but the baseline key (rule id, path, snippet) is not:
+    the same construct flagged on two lines — or two messages from
+    one rule on one line — shares a baseline key. Occurrences of a
+    key are ranked by line (never by their order in `findings`):
+    the earliest keeps the plain baseline hash, so existing ids do
+    not change, and later occurrences hash the key plus their rank.
+    Ids therefore depend neither on report order nor on absolute
+    line numbers — shifting every occurrence by the same number of
+    lines keeps each id, so GitLab's vulnerability history and
+    triage state survive small edits."""
+    findings = list(findings)
+    groups = {}
+    for idx, f in enumerate(findings):
+        key = "|".join((f.rule_id, f.path, f.snippet))
+        groups.setdefault(key, []).append(idx)
+    ids = [None] * len(findings)
+    for key, idxs in groups.items():
+        idxs.sort(key=lambda i: (findings[i].line, i))
+        for rank, idx in enumerate(idxs, start=1):
+            if rank == 1:
+                ids[idx] = _gitlab_vuln_id(findings[idx])
+            else:
+                ids[idx] = hashlib.sha256(
+                    f"{key}|{rank}".encode("utf-8")).hexdigest()
+    return ids
+
+
 def write_gitlab(findings, out_path):
     """GitLab SAST report (schema 15.x).
 
     One vulnerability entry per finding: `id` is the stable hash of
-    the baseline key, `category` is always "sast", `severity` maps
+    the baseline key, made unique per finding when two findings share
+    a baseline key (see `_gitlab_vuln_ids`), `category` is always
+    "sast", `severity` maps
     Loophalt's critical/high/medium onto GitLab's Critical/High/
     Medium, and `identifiers` carries the Loophalt rule id (with a
     link to the rule docs) plus the rule's CWE identifier (with a
@@ -9429,9 +12466,17 @@ def write_gitlab(findings, out_path):
     taint-tracked findings and Medium otherwise. A clean scan emits
     an empty `vulnerabilities` list with the same `scan` block.
     """
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Materialize once: _gitlab_vuln_ids iterates the findings and
+    # the zip below iterates them again, so a one-shot iterable
+    # (e.g. a generator) would otherwise yield an empty report.
+    findings = list(findings)
+    # Schema 15.x pins start_time/end_time to
+    # ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$ (UTC, no "Z" suffix and
+    # no numeric offset), so format the UTC time without either.
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    vuln_ids = _gitlab_vuln_ids(findings)
     vulns = [{
-        "id": _gitlab_vuln_id(f),
+        "id": vid,
         "category": "sast",
         "name": f.title,
         "message": f.why,
@@ -9453,7 +12498,7 @@ def write_gitlab(findings, out_path):
         }] if f.cwe else []),
         "location": {"file": f.path, "start_line": f.line,
                      "end_line": f.line},
-    } for f in findings]
+    } for f, vid in zip(findings, vuln_ids)]
     report = {
         "version": _GITLAB_SCHEMA_VERSION,
         "schema": _GITLAB_SCHEMA_URL,
@@ -9463,6 +12508,12 @@ def write_gitlab(findings, out_path):
             "start_time": now,
             "end_time": now,
             "scanner": {
+                "id": "loophalt",
+                "name": "Loophalt",
+                "version": VERSION,
+                "vendor": {"name": "Loophalt"},
+            },
+            "analyzer": {
                 "id": "loophalt",
                 "name": "Loophalt",
                 "version": VERSION,
@@ -9630,12 +12681,144 @@ def suggest_fix(finding, lines):
         return raw, raw.replace(".innerHTML =", ".textContent ="), \
             "only safe when you meant to insert text, not HTML"
     if rid == "TLS002":
+        if finding.path.endswith((".rb", ".erb")):
+            # Ruby ssl_version pins (issue #287): a dotted "TLSv1.2" is
+            # not a valid Ruby ssl_version value, so suggest the
+            # underscore form instead. The _1 form must come before the
+            # bare form, or ":TLSv1" would match inside ":TLSv1_1" and
+            # corrupt it.
+            for a, b in ((":TLSv1_1", ":TLSv1_2"), (":TLSv1", ":TLSv1_2"),
+                         (":SSLv3", ":TLSv1_2"), (":SSLv23", ":TLSv1_2"),
+                         ('"TLSv1_1"', '"TLSv1_2"'), ('"TLSv1"', '"TLSv1_2"'),
+                         ('"SSLv3"', '"TLSv1_2"'), ('"SSLv23"', '"TLSv1_2"'),
+                         ("'TLSv1_1'", "'TLSv1_2'"), ("'TLSv1'", "'TLSv1_2'"),
+                         ("'SSLv3'", "'TLSv1_2'"), ("'SSLv23'", "'TLSv1_2'")):
+                if a in raw:
+                    return raw, raw.replace(a, b), None
+            return None
         for a, b in (("tls.VersionTLS10", "tls.VersionTLS12"),
                      ("tls.VersionTLS11", "tls.VersionTLS12"),
                      ("'TLSv1.1'", "'TLSv1.2'"), ('"TLSv1.1"', '"TLSv1.2"'),
                      ("'TLSv1'", "'TLSv1.2'"), ('"TLSv1"', '"TLSv1.2"')):
             if a in raw:
                 return raw, raw.replace(a, b), None
+    if rid == "RAND004":
+        # rand()/mt_rand() -> random_int() is a drop-in: same (min, max)
+        # arguments, CSPRNG-backed since PHP 7. Only when the call takes
+        # arguments — random_int() with none is a fatal error. uniqid() /
+        # lcg_value() / array_rand() / str_shuffle() have no drop-in
+        # replacement, so they stay suggestion-less.
+        new = re.sub(r"(?<![\w.])(?:mt_)?rand\s*\(\s*(?=[^)\s])",
+                     "random_int(", raw)
+        if new != raw:
+            return raw, new, "needs: PHP 7+ (random_int)"
+    if rid == "TLS003":
+        new = raw
+        note = None
+        new = re.sub(r"ssl\.CERT_NONE\b", "ssl.CERT_REQUIRED", new)
+        new = re.sub(r"_create_unverified_context\s*\(",
+                     "create_default_context(", new)
+        new = re.sub(r"(check_hostname\s*=\s*)False", r"\1True", new)
+        new = re.sub(r"(strictSSL\s*:\s*)false", r"\1true", new)
+        new = re.sub(
+            r"(NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"])0(['\"])",
+            r"\g<1>1\g<2>", new)
+        new = re.sub(
+            r"(NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*)0(?![\d'\"])",
+            r"\g<1>1", new)
+        before_verifyhost = new
+        new = re.sub(r"(CURLOPT_SSL_VERIFYHOST\s*,\s*)(0|false)\b",
+                     r"\g<1>2", new)
+        if new != before_verifyhost:
+            note = ("2 = verify the host name matches the certificate "
+                    "(0 = no check at all)")
+        new = re.sub(r"(['\"]verify['\"]\s*=>\s*)false", r"\1true", new)
+        # Ruby (issue #358): HTTParty `verify: false` and Faraday /
+        # OpenURI `verify_mode:` / `ssl_verify_mode: VERIFY_NONE`.
+        new = re.sub(r"(verify\s*:\s*)false", r"\1true", new)
+        new = re.sub(r"(verify_mode\s*:\s*)OpenSSL::SSL::VERIFY_NONE",
+                     r"\1OpenSSL::SSL::VERIFY_PEER", new)
+        if new != raw:
+            return raw, new, note
+    if rid == "COOKIE001":
+        new = raw
+        new = re.sub(
+            r"((?:SESSION|CSRF)_COOKIE_(?:HTTPONLY|SECURE)\s*=\s*)False",
+            r"\1True", new)
+
+        def _true_for(m):
+            # Preserve the literal's capitalisation: Python True,
+            # JS/PHP true.
+            return m.group(1) + ("True" if m.group(2)[:1].isupper()
+                                  else "true")
+
+        new = re.sub(r"(?i)(httponly['\"]?\s*(?::|=>|=)\s*)(false)",
+                     _true_for, new)
+        new = re.sub(r"(?i)(secure['\"]?\s*(?::|=>|=)\s*)(false)",
+                     _true_for, new)
+        if new != raw:
+            return raw, new, None
+        # Heuristic shape: .set_cookie(...) with no HttpOnly flag at all.
+        # Python only: Flask/Django set_cookie() both accept httponly as
+        # a keyword argument, so appending it before the closing paren is
+        # safe. The JS res.cookie() shape is left out — a third positional
+        # argument may already be the options object, so appending a
+        # fourth would silently not apply.
+        if "httponly" not in raw.lower() and re.search(
+                r"\.set_cookie\s*\(.*\)\s*$", raw):
+            new = re.sub(r"\)\s*$", ", httponly=True)", raw.rstrip())
+            if new != raw:
+                return raw, new, None
+    if rid == "JWT002":
+        new = raw
+        notes = []
+        # Weak secret literal -> environment lookup (language from the
+        # finding's file extension).
+        ext = os.path.splitext(finding.path)[1].lower()
+        env_expr = {
+            ".py": 'os.environ["JWT_SECRET"]',
+            ".js": "process.env.JWT_SECRET",
+            ".ts": "process.env.JWT_SECRET",
+            ".mts": "process.env.JWT_SECRET",
+            ".cts": "process.env.JWT_SECRET",
+            ".php": "getenv('JWT_SECRET')",
+            ".rb": 'ENV["JWT_SECRET"]',
+            ".erb": 'ENV["JWT_SECRET"]',
+        }.get(ext)
+        if env_expr:
+            m = re.search(
+                r"(?i)\bjwt(?:\.|::)(?:verify|decode|sign|encode)\b"
+                r"[^\n]*?(['\"])(?:secret|changeme|password|123456|key)\1",
+                raw)
+            if m:
+                new = raw[:m.start(1)] + env_expr + raw[m.end(0):]
+                notes.append("set JWT_SECRET in the environment"
+                             + ("; needs: import os" if ext == ".py"
+                                else ""))
+        # 'none' in the accepted algorithms -> HS256 (the standard
+        # default). Only the token inside the algorithms list is
+        # touched, so a stray 'none' string elsewhere on the line is
+        # left alone.
+        for pat in (r"(?i)algorithms?\s*[:=]\s*\[[^\]]*['\"]none['\"]",
+                    r"WithValidMethods\s*\([^)]*['\"]none['\"]"):
+            m = re.search(pat, new)
+            if m:
+                span = m.group(0)
+                fixed = re.sub(
+                    r"(?i)(['\"])none\1",
+                    lambda g: g.group(1) + "HS256" + g.group(1),
+                    span, count=1)
+                new = new[:m.start()] + fixed + new[m.end():]
+                notes.append("HS256 is the standard default — only allow "
+                             "algorithms your issuer actually uses")
+                break
+        fixed_sig = re.sub(r"(['\"]verify_signature['\"]\s*:\s*)False",
+                           r"\1True", new)
+        if fixed_sig != new:
+            new = fixed_sig
+            notes.append("signature verification restored")
+        if new != raw:
+            return raw, new, "; ".join(notes) or None
     if rid == "PERM001":
         new = re.sub(r"0o777\b", "0o755", raw)
         new = re.sub(r"0o666\b", "0o644", new)
@@ -9775,6 +12958,17 @@ def build_parser():
                    help="scan the git HISTORY (all refs) of the target "
                         "repo instead of its working tree — catches "
                         "secrets that were committed and later removed")
+    s.add_argument("--stdin-lang", default=None, metavar="LANG",
+                   choices=["cs", "docker", "go", "js", "php", "py", "rb",
+                            "tf", "yaml"],
+                   help="language of stdin when scanning '-' (issue "
+                        "#143); required unless --stdin-filename has a "
+                        "known extension")
+    s.add_argument("--stdin-filename", default=None, metavar="FILE",
+                   help="filename shown in reports for stdin input "
+                        "(issue #143); guesses the language from its "
+                        "extension and locates .loophalt.json in its "
+                        "directory")
     s.add_argument("--explain", metavar="RULEID",
                    help="show detail for one rule ID and exit")
     return p
@@ -9814,7 +13008,10 @@ def _materialize_history(root, cap=2000):
     """Write every unique blob from the repo's history (all refs)
     into a temp tree as <sha12>/<path>, so the normal scanner can run
     over history unchanged. Returns (tmpdir, {tmpfile: (path, sha)},
-    total_blobs). Raises ValueError when root is not a git repo."""
+    total_blobs). A file target selects its containing repository,
+    not just that file's history. Raises ValueError outside a git repo."""
+    if os.path.isfile(root):
+        root = os.path.dirname(os.path.abspath(root))
     def git(*a):
         proc = subprocess.run(["git", "-C", root] + list(a),
                               capture_output=True, text=True)
@@ -9871,6 +13068,44 @@ def _write_report(write, out_path, label):
     return True
 
 
+def _scan_stdin(args):
+    """Scan piped stdin (issue #143). Returns (findings, plan, stats,
+    display_path, lines).
+
+    `-` is the only path. --stdin-lang states the language;
+    --stdin-filename guesses it from the extension and is the path
+    shown in reports (default `<stdin>`); its directory is the config
+    root, so a piped snippet honours the same .loophalt.json as the
+    file it came from. The --max-size cap applies to the piped bytes
+    exactly as to a file. Raises ValueError with a user-facing message
+    on a usage error; stdin is read once, here.
+    """
+    lang = args.stdin_lang
+    display_path = args.stdin_filename or "<stdin>"
+    if lang is None and args.stdin_filename:
+        lang = detect_lang(args.stdin_filename)
+    if lang is None:
+        raise ValueError(
+            "scan - needs --stdin-lang "
+            "{cs,docker,go,js,php,py,rb,tf,yaml} or --stdin-filename "
+            "with a known extension")
+    raw = (sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer")
+           else sys.stdin.read().encode("utf-8"))
+    config_root = (os.path.dirname(os.path.abspath(args.stdin_filename))
+                   if args.stdin_filename else ".")
+    config = load_config(args.config, config_root)
+    plan = [(config_root, config, [])]
+    if args.max_size and len(raw) > args.max_size * 1024:
+        # same cap as a file scan (see skip_reason): oversized input is
+        # skipped, not scanned — the shared tail reports the count.
+        return [], plan, {"scanned": 0, "skipped": 1}, display_path, []
+    text = raw.decode(utf16_encoding(raw[:SKIP_SNIFF_BYTES]) or "utf-8",
+                      errors="replace")
+    lines = text.splitlines()
+    findings = scan_lines(display_path, lang, lines, config)
+    return findings, plan, {"scanned": 1}, display_path, lines
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -9909,7 +13144,8 @@ def main(argv=None):
     if not args.paths:
         parser.error("the following arguments are required: path")
 
-    missing = [p for p in args.paths if not os.path.exists(p)]
+    missing = [p for p in args.paths
+               if p != "-" and not os.path.exists(p)]
     if missing:
         for p in missing:
             print(f"loophalt: no such file or directory: {p}",
@@ -9927,6 +13163,19 @@ def main(argv=None):
         # "one worker per CPU" (issue #28).
         print("loophalt: --jobs must be >= 0", file=sys.stderr)
         return 2
+
+    # stdin scan (issue #143): `-` is the only path, and --history
+    # needs a repo on disk, so the two never mix.
+    stdin_mode = "-" in args.paths
+    if stdin_mode:
+        if len(args.paths) != 1:
+            print("loophalt: '-' cannot be combined with file paths",
+                  file=sys.stderr)
+            return 2
+        if getattr(args, "history", False):
+            print("loophalt: --history cannot scan stdin",
+                  file=sys.stderr)
+            return 2
 
     use_color = not args.no_color and sys.stdout.isatty()
     color = Color(use_color)
@@ -9955,18 +13204,37 @@ def main(argv=None):
               f"version(s) from git history ({total_blobs} blobs)",
               file=sys.stderr)
         scan_paths = [tmpdir]
-    # Each root keeps its own .loophalt.json / .loophaltignore; an
-    # explicit --config wins for every root.
-    plan = [(root, load_config(args.config, orig),
-             load_ignore_patterns(orig))
-            for root, orig in zip(scan_paths, args.paths)]
-    stats = {}
-    findings, ignored = _scan_roots(plan, excludes,
-                                    cache_path=args.cache, stats=stats,
-                                    max_size_kb=args.max_size,
-                                    jobs=args.jobs)
-    cached = stats.get("cached", 0)
-    skipped = stats.get("skipped", 0)
+    if stdin_mode:
+        # stdin is read once, scanned in memory, and then flows
+        # through the same severity filter, baseline, report writers
+        # and exit-code contract as a file scan below. --cache does
+        # not apply to a one-shot pipe, and there is nothing to
+        # ignore — the config still comes from --stdin-filename's
+        # directory (or the working directory) via _scan_stdin.
+        try:
+            (findings, plan, stats, stdin_path,
+             stdin_lines) = _scan_stdin(args)
+        except ValueError as exc:
+            print(f"loophalt: {exc}", file=sys.stderr)
+            return 2
+        ignored = 0
+        cached = 0
+        skipped = stats.get("skipped", 0)
+    else:
+        stdin_path = None
+        stdin_lines = None
+        # Each root keeps its own .loophalt.json / .loophaltignore; an
+        # explicit --config wins for every root.
+        plan = [(root, load_config(args.config, orig),
+                 load_ignore_patterns(orig))
+                for root, orig in zip(scan_paths, args.paths)]
+        stats = {}
+        findings, ignored = _scan_roots(plan, excludes,
+                                        cache_path=args.cache, stats=stats,
+                                        max_size_kb=args.max_size,
+                                        jobs=args.jobs)
+        cached = stats.get("cached", 0)
+        skipped = stats.get("skipped", 0)
 
     # --severity is the minimum severity for the whole run (issue #71):
     # filter once, here, so the console report, every report writer
@@ -10065,7 +13333,8 @@ def main(argv=None):
         if not _write_report(
                 lambda: write_json(findings, args.json_out, ignored,
                                    cached=cached, skipped=skipped,
-                                   rule_errors=len(_rule_errors)),
+                                   rule_errors=len(_rule_errors),
+                                   files_scanned=stats.get("scanned", 0)),
                 args.json_out, "JSON report"):
             return 2
     if args.sarif_out:
@@ -10106,6 +13375,10 @@ def main(argv=None):
                 files_lines[path] = read_text(path).splitlines()
             except OSError:
                 continue
+        if stdin_mode:
+            # suggestions diff against the piped lines, not against
+            # whatever file --stdin-filename happens to name on disk
+            files_lines[stdin_path] = stdin_lines
         print_fix_dry(findings, files_lines)
 
     if args.fail_on == "never":
