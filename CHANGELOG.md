@@ -6,6 +6,8 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
 
 ### Added
 
+- **SES001: PHP session fixation via session_id() with user-controlled input (fixes #720)** — `session_id($_GET['PHPSESSID'])`, a tainted variable, or a concatenated superglobal now fires SES001 (medium, CWE-384). A literal argument, the bare `session_id()` getter, and `session_regenerate_id(true)` stay silent, as do method/static calls and sinks named only in a comment or a string. PHP fixtures extended and covered by selftest; `scan --rules` lists SES001 with `php`; `CACHE_VERSION` 54.
+
 - **TLS002 ported to C# (fixes #701)** — `ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls / Tls11`, `SslClientAuthenticationOptions.EnabledSslProtocols = SslProtocols.Tls / Tls10 / Tls11` and `HttpClientHandler.SslProtocols = SslProtocols.Tls10 / Tls11` now fire TLS002 (medium, CWE-327). `SecurityProtocolType.Tls12` and `SslProtocols.Tls12 | SslProtocols.Tls13` stay silent, and `--fix-dry` suggests the TLS 1.2 pin. C# fixtures extended and covered by selftest; `scan --rules` lists TLS002 with `js,py,go,php,rb,cs`; `CACHE_VERSION` 53.
 
 - **BIND001 ported to C# (fixes #695)** — Kestrel / socket binds to all interfaces now fire BIND001 (medium, CWE-200): `UseUrls("http://0.0.0.0:5000")` and `Urls.Add("http://0.0.0.0:5000")` (including the `http://*:5000` wildcard), `ConfigureKestrel(o => o.ListenAnyIP(5000))` / `Listen(IPAddress.Any, ...)`, and `new TcpListener(IPAddress.Any, port)` / `new IPEndPoint(IPAddress.Any, port)`. `127.0.0.1`, `IPAddress.Loopback` and `ListenLocalhost` stay silent. C# fixtures extended and covered by selftest; `scan --rules` lists BIND001 with `js,py,go,php,rb,rs,cs`; `CACHE_VERSION` 50.
