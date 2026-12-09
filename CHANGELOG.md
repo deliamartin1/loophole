@@ -6,7 +6,18 @@ All notable changes to Loophalt (formerly Loophole) are documented here.
 
 ### Added
 
-- **SES001: PHP session fixation via session_id() with user-controlled input (fixes #720)** — `session_id($_GET['PHPSESSID'])`, a tainted variable, or a concatenated superglobal now fires SES001 (medium, CWE-384). A literal argument, the bare `session_id()` getter, and `session_regenerate_id(true)` stay silent, as do method/static calls and sinks named only in a comment or a string. PHP fixtures extended and covered by selftest; `scan --rules` lists SES001 with `php`; `CACHE_VERSION` 75.
+- **TLS002 ported to Rust (fixes #841)** — openssl
+  `set_min_proto_version(Some(SslVersion::TLS1_0 | TLS1_1))` and
+  `set_max_proto_version(...)` with the same versions now fire TLS002
+  (medium, CWE-327), including a fully-qualified
+  `openssl::ssl::SslVersion::...` path. TLS 1.2/1.3 pins and a bare
+  version mention outside a setter stay silent; rustls cannot
+  negotiate TLS 1.0/1.1 at all, so there is no rustls pattern to add.
+  `--fix-dry` suggests the TLS 1.2 pin. Rust fixtures extended and
+  covered by selftest; `scan --rules` lists TLS002 with
+  `js,py,go,php,rb,cs,rs`; `CACHE_VERSION` 75.
+
+- **SES001: PHP session fixation via session_id() with user-controlled input (fixes #720)** — `session_id($_GET['PHPSESSID'])`, a tainted variable, or a concatenated superglobal now fires SES001 (medium, CWE-384). A literal argument, the bare `session_id()` getter, and `session_regenerate_id(true)` stay silent, as do method/static calls and sinks named only in a comment or a string. PHP fixtures extended and covered by selftest; `scan --rules` lists SES001 with `php`; `CACHE_VERSION` 76.
 
 - **XSS005 ported to Python (fixes #849)** — `Markup(tainted)` /
   `markupsafe.Markup(...)` / `jinja2.Markup(...)` / `flask.Markup(...)`
